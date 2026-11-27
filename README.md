@@ -410,7 +410,7 @@ On Windows (local fping) the processes run with `-Q 1`: the Cygwin fping buffers
 its one-second interval summaries (stderr) arrive at once. A host counts as UP when it answered in that second, as
 a timeout when it did not.
 
-The Windows fping 4.2 build has no IPv6 (`-6` fails with "IPv6 not supported by this binary"). eping probes this once;
+The old Windows fping 4.2 build (before package 1.11) has no IPv6 (`-6` fails with "IPv6 not supported by this binary"). eping probes this once;
 without IPv6 support, hosts that resolve to IPv6 addresses are shown as NO-DNS and no IPv6 process is started.
 
 - **Period:** fping pings every host once per period = `-w` (at least 200 ms), raised to
