@@ -406,7 +406,7 @@ eping starts long-running `fping -l` processes and takes one snapshot of their l
 per round. A process keeps one ICMP identifier for its whole life (few NAT / conntrack entries
 on a router) and a jump host sees one command instead of one per round.
 
-On Windows (local fping) the processes run with `-Q 1`: the Cygwin fping buffers its per-ping lines when writing to a pipe,
+With the old Windows fping 4.2 (no IPv6; the current package ships a newer build) the processes run with `-Q 1`: the Cygwin fping buffers its per-ping lines when writing to a pipe,
 its one-second interval summaries (stderr) arrive at once. A host counts as UP when it answered in that second, as
 a timeout when it did not.
 

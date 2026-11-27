@@ -7,7 +7,7 @@
 # I knew how it worked.
 # Now, only god knows it!
 # - - - - - - - - - - - - - - - - - - - - - - - -
-VERSION = '4.88'
+VERSION = '4.90'
 version = VERSION  # legacy alias (kept for existing references)
 
 # --- scaling limits ---
@@ -1280,8 +1280,9 @@ def fping_has_ipv6():
                                encoding='utf-8', errors='replace', timeout=10)
             if 'not supported' in (p.stdout or '').lower():
                 ok = False
-        except Exception:
-            pass
+        except Exception as e:
+            _debug_err('fping IPv6 probe', e)
+        _debug_event((get_date_time(), 'fping IPv6 support: %s' % ('yes' if ok else 'no')))
         _fping_v6[0] = ok
     return _fping_v6[0]
 
@@ -1368,8 +1369,8 @@ def _dns_bg_worker():
         name, ttl = _dns_bg['q'].get()
         try:
             resolve_name(name, ttl, force=True)
-        except Exception:
-            pass
+        except Exception as e:
+            _debug_err('dns worker (%s)' % name, e)
         finally:
             with _dns_lock:
                 _dns_bg['inflight'].discard(name)
@@ -1395,8 +1396,8 @@ def _dns_bg_sched():
         time.sleep(1.0)
         try:
             _dns_bg_scan()
-        except Exception:
-            pass
+        except Exception as e:
+            _debug_err('dns scheduler', e)
 
 
 def dns_bg_request(names, ttl):
@@ -2083,13 +2084,8 @@ def split_seq(seq, num_pieces):
         yield seq[start:stop]
         start = stop
 
-# A scan round can take many seconds. To stay responsive the main thread watches the
-# worker threads instead of blocking in join(), and can terminate the running fping
-# processes when the user presses a key. Cutting a round short is safe: a host that
-# produced no output simply keeps its previous state, it is never reported DOWN.
-_running_procs = []
-_procs_lock    = threading.Lock()
-_abort_scan    = False
+
+_web_error     = ''   # set when the web server thread died - shown in scan_desc
 _scan_error    = ''   # last fatal error from a worker (e.g. fping vanished) - shown in scan_desc
 
 
@@ -2114,28 +2110,22 @@ def parse_fping_line(line, timestamp):
         pass
     return None
 
-def scan_reset_abort():
-    global _abort_scan
-    with _procs_lock:
-        _abort_scan = False
-        del _running_procs[:]
-
-def scan_abort():
-    global _abort_scan
-    with _procs_lock:
-        _abort_scan = True
-        procs = list(_running_procs)
-    for pr in procs:
-        try:
-            pr.terminate()
-        except Exception:
-            pass
-
 
 def _debug_event(ev):
     """Queue a log comment (timestamp, text) only with -debug."""
     if DEBUG_EVENTS:
         _source_events.append(ev)
+
+
+_debug_err_seen = set()
+
+
+def _debug_err(where, exc):
+    """Log an otherwise swallowed exception as a -debug comment (each distinct text once)."""
+    key = (where, repr(exc))
+    if DEBUG_EVENTS and key not in _debug_err_seen and len(_debug_err_seen) < 100:
+        _debug_err_seen.add(key)
+        _debug_event((get_date_time(), 'INTERNAL ERROR in %s: %s: %s' % (where, type(exc).__name__, exc)))
 
 def get_date_time():
     now = datetime.datetime.now()
@@ -3547,9 +3537,9 @@ atexit.register(loop_stop)
 def _loop_start_engine(fam, chunk, iv, period):
     """Start one 'fping -l' process for chunk. Returns False when it cannot be started."""
     cmd = ['fping', '-' + fam, '-l', '-p', str(period), '-t', str(loop_timeout_ms()), '-i', str(iv)]
-    if os.name == 'nt' and not ssh_target:
-        # The Windows fping (Cygwin) buffers stdout in blocks when it writes to a pipe, so the
-        # per-ping lines never arrive. -Q prints an interval summary to stderr (unbuffered).
+    if os.name == 'nt' and not ssh_target and not fping_has_ipv6():
+        # The old Windows fping 4.2 (Cygwin, no IPv6) buffers stdout in blocks when it writes to a
+        # pipe, so the per-ping lines never arrive. -Q prints an interval summary to stderr (unbuffered).
         cmd.extend(['-Q', '1'])
     if use_check_source and '--check-source' in fping_capabilities():
         cmd.append('--check-source')
@@ -3914,6 +3904,8 @@ def run_ping_round(active_hosts_list, threads_arg, rate_pps=DEFAULT_RATE_PPS,
         scan_desc += ', %d by CSV IP (no DNS)' % len(_csv_fb_names)
     if _scan_error:
         scan_desc += ' | ERROR: ' + _scan_error
+    if _web_error:
+        scan_desc += ' | ERROR: ' + _web_error
     timings['groups'].append(('loop restarts=%d adds=%d pend=%d dnspend=%d abort=%d silent=%d young=%d' % (
         _loop_stats['restarts'], _loop_stats['adds'], lstat['pend'], _dns_bg['pending'], lstat['abort'], lstat['silent'], lstat['young']),
         len(targets), '%dmiss' % miss_limit, interval_ms, timings['ping']))
@@ -8442,10 +8434,12 @@ def start_web_server(bind_addr, port):
     except OSError as e:
         error_handler('ERROR: unable to bind web gui to ' + str(bind_addr) + ':' + str(port) + ' - ' + str(e))
     def serve():
+        global _web_error
         try:
             httpd.serve_forever()
-        except Exception:
-            pass          # never print - the terminal may be running curses
+        except Exception as e:
+            _web_error = 'web server stopped: %s: %s' % (type(e).__name__, e)   # never print - curses may run
+            _debug_err('web server', e)
     t = threading.Thread(target=serve, daemon=True)
     t.start()
     return httpd
