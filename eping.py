@@ -7,7 +7,7 @@
 # I knew how it worked.
 # Now, only god knows it!
 # - - - - - - - - - - - - - - - - - - - - - - - -
-VERSION = '4.86'
+VERSION = '4.88'
 version = VERSION  # legacy alias (kept for existing references)
 
 # --- scaling limits ---
@@ -1263,6 +1263,27 @@ def fping_capabilities():
             pass
         _fping_caps = caps
     return _fping_caps
+
+
+_fping_v6 = [None]
+
+
+def fping_has_ipv6():
+    """True when the local fping accepts -6 (the Windows build 4.2 does not). Probed once."""
+    if ssh_target:
+        return True
+    if _fping_v6[0] is None:
+        ok = True
+        try:
+            p = subprocess.run(['fping', '-6', '-c', '1', '-t', '100', '::1'], stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                               encoding='utf-8', errors='replace', timeout=10)
+            if 'not supported' in (p.stdout or '').lower():
+                ok = False
+        except Exception:
+            pass
+        _fping_v6[0] = ok
+    return _fping_v6[0]
 
 
 def tune_group(group_hosts, total_hosts, rate_pps, threads_arg, interval_arg):
@@ -3349,6 +3370,9 @@ def rotate_log_if_needed(logfile_file_name, max_size_mb, max_files, tz_offset=0)
 LOOP_RESTART_DELAY = 5.0     # s before a dead fping / ssh is started again
 LOOP_MIN_PERIOD_MS = 200
 _LOOP_RE   = re.compile(r'^(\S+)\s+:\s+\[\d+\],\s+(.*)$')
+# -Q 1 summary (local Windows fping): '[hh:mm:ss]' header, then per host 'xmt/rcv/%loss = x/y/z%[, min/avg/max = a/b/c]'
+_LOOP_TS_RE  = re.compile(r'^\[\d\d:\d\d:\d\d\]\s*$')
+_LOOP_SUM_RE = re.compile(r'^(\S+)\s+:\s+xmt/rcv/%loss = (\d+)/(\d+)/\d+%(?:, min/avg/max = [\d.]+/([\d.]+)/[\d.]+)?')
 _loop_cv   = threading.Condition()
 _loop      = {'key': None, 'engines': [], 'state': {}, 'fail': '',
               'stray': collections.deque(maxlen=3), 'started': 0.0}
@@ -3416,7 +3440,17 @@ def loop_period_ms():
 
 def parse_loop_line(line):
     """One line of 'fping -l' output -> (host, kind, rtt) or None.
-    kind: 'up' | 'miss' (timed out) | 'nodns'."""
+    kind: 'up' | 'miss' (timed out) | 'nodns' | 'skip' (alive marker without a result).
+    Also reads the -Q 1 interval summaries (see _loop_start_engine)."""
+    if _LOOP_TS_RE.match(line):
+        return '', 'skip', ''
+    m = _LOOP_SUM_RE.match(line)
+    if m:
+        if int(m.group(3)) > 0 and m.group(4):
+            return m.group(1), 'up', format(float(m.group(4)), '.2f')
+        if int(m.group(2)) > 0:
+            return m.group(1), 'miss', ''
+        return m.group(1), 'skip', ''
     m = _LOOP_RE.match(line)
     if m:
         rest = m.group(2)
@@ -3451,6 +3485,8 @@ def _loop_reader(proc, eng, chunk):
             host, kind, rtt = res
             if not eng['first_out']:
                 eng['first_out'] = time.time()
+            if kind == 'skip':
+                continue
             st = _loop['state'].get(host)
             if st is None:
                 st = _loop['state'][host] = {'n': 0, 'kind': kind, 'rtt': '', 'misses': 0, 'ts': 0.0}
@@ -3511,6 +3547,10 @@ atexit.register(loop_stop)
 def _loop_start_engine(fam, chunk, iv, period):
     """Start one 'fping -l' process for chunk. Returns False when it cannot be started."""
     cmd = ['fping', '-' + fam, '-l', '-p', str(period), '-t', str(loop_timeout_ms()), '-i', str(iv)]
+    if os.name == 'nt' and not ssh_target:
+        # The Windows fping (Cygwin) buffers stdout in blocks when it writes to a pipe, so the
+        # per-ping lines never arrive. -Q prints an interval summary to stderr (unbuffered).
+        cmd.extend(['-Q', '1'])
     if use_check_source and '--check-source' in fping_capabilities():
         cmd.append('--check-source')
     use_stdin = len(chunk) > FPING_STDIN_THRESH or bool(ssh_target)
@@ -3823,6 +3863,11 @@ def run_ping_round(active_hosts_list, threads_arg, rate_pps=DEFAULT_RATE_PPS,
                    else (dns_family if dns_family in ('4', '6') else '4'))
         if fam:
             by_fam[fam].append(t)
+    if by_fam['6'] and not fping_has_ipv6():
+        # this fping cannot ping IPv6: report those hosts as NO-DNS instead of failing the loop
+        for t in by_fam['6']:
+            unresolved.extend(name_map.get(t, [t]))
+        by_fam['6'] = []
     pinged = by_fam['4'] + by_fam['6']      # only what is handed to fping can be judged
 
     base_ms    = loop_period_ms()

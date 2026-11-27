@@ -1,4 +1,4 @@
-# eping.py 4.86
+# eping.py 4.87
 
 Continuous ICMP reachability monitor built on `fping`. Scans a host list in a loop,
 reports each host UP/DOWN/NO-DNS, counts state changes. CLI (curses) or web GUI.
@@ -405,6 +405,13 @@ authentication. Default bind `0.0.0.0` — use `-bind 127.0.0.1` outside trusted
 eping starts long-running `fping -l` processes and takes one snapshot of their latest results
 per round. A process keeps one ICMP identifier for its whole life (few NAT / conntrack entries
 on a router) and a jump host sees one command instead of one per round.
+
+On Windows (local fping) the processes run with `-Q 1`: the Cygwin fping buffers its per-ping lines when writing to a pipe,
+its one-second interval summaries (stderr) arrive at once. A host counts as UP when it answered in that second, as
+a timeout when it did not.
+
+The Windows fping 4.2 build has no IPv6 (`-6` fails with "IPv6 not supported by this binary"). eping probes this once;
+without IPv6 support, hosts that resolve to IPv6 addresses are shown as NO-DNS and no IPv6 process is started.
 
 - **Period:** fping pings every host once per period = `-w` (at least 200 ms), raised to
   `hosts x interval + timeout` so one pass fits. A round ends when every host delivered a new
