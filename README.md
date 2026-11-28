@@ -284,6 +284,45 @@ Single self-contained page, no external resources.
   only). A pasted inventory `.csv` (with the `IP Address`/`Hostname` header) also updates hosts already in
   the list: IP entries (e.g. from a `.txt`) are renamed to the CSV hostname, history kept, and the CSV
   values are attached. Works with `-wvc` too.
+- **HOST MANAGER** (button after FILE OPERATIONS; sections SMART SCAN, REMOVE OFFLINE HOSTS, SCHEDULED TASKS): SMART SCAN scans a large range (e.g. `10.0.0.0/8`, up to all of RFC1918 per
+  run - the RFC1918 checkbox below the NETWORKS field enters `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`,
+  unticking removes them again) in two steps. Phase 1 pings the first and the last usable address of every network (NETWORK SIZE `/16`..`/30`,
+  default `/24`: `.1` and `.254` - network and broadcast address never answer; a /31 uses both, a /32 its
+  address). EXTRA PROBES are optional last-octet values (e.g. `.10, .240`; an offset outside a network is
+  skipped, in a network larger than /24 it counts for its first /24). Phase 2 scans every address of the
+  alive networks (those whose probes answered). The result is only kept in the dialog: SHOW NETWORKS lists the alive networks
+  (with the number of answering probe addresses; filter field, ALL / NONE, COPY), SHOW HOSTS lists the
+  reachable addresses (COPY copies all of them, one per line), ADD TO EPING hands them to the check list (same
+  path as ADD/DEL LIST: duplicates are ignored, the log gets an `ADD list` row). STOP AFTER PROBE ends the
+  run after phase 1; SHOW NETWORKS then lets you tick the networks to scan (all are ticked; deselected networks,
+  including their probe hosts, are dropped from the result) and SCAN NETWORKS (shown in green as the next step) continues with phase 2 for the
+  ticked ones (above 5000 alive networks the list is read-only and all of them are scanned). STOP ends a run at any time (the dialog shows
+  `STOPPING ...` until the fping processes have ended) and keeps the hosts found so far. The dialog shows
+  a live preview (networks / probe count), a progress bar with the estimated time left, the number of
+  alive networks and hosts found, and a history of the steps; SHOW HOSTS works while a run is active and
+  keeps refreshing the list. The button shows the progress while a run is active, the dialog can be closed
+  and reopened. Opening the dialog while no run is active clears the previous result (the entries stay). Every network of SHOW NETWORKS has a checkbox: untick it to skip it in SCAN NETWORKS, or (after the scan) to leave its hosts out of ADD TO EPING. The SHOW HOSTS list is editable - only what stays in the list is added. ADD TO EPING turns green when a scan has finished and clears the window after it. Buttons that cannot act yet are not shown (STOP only while a run is active, SHOW NETWORKS / SHOW HOSTS / ADD TO EPING only when there is something to show or add). A new run over the same range is a manual rescan:
+  ADD TO EPING adds new hosts, existing ones stay, nothing is removed. RATE (default 1000 pps) sets the
+  packet rate; phase 1 retries once, phase 2 sends one packet per address. More than 2,000,000 addresses
+  in the alive networks stops with an error (use a smaller range or network size). IPv4 only. With a jump host
+  active (JUMPHOST) the probes and scans run there (fping on the jump host, targets via stdin; fewer
+  parallel ssh sessions, larger chunks). The source is read at START - do not switch it during a run. The
+  TUI has no HOST MANAGER yet.
+  **SCHEDULED TASKS** (scheduled smart scans): any number of discoveries that repeat (NAME, EVERY 5 min .. 24 h, RATE, with the
+  NETWORKS / NETWORK SIZE / EXTRA PROBES of the dialog; ADD TO SCHEDULE). The list shows next run, last result and
+  state per entry; EDIT / SAVE, PAUSE / RESUME, RUN NOW and DELETE work per entry. The runs go one after the other
+  in the background (own fping processes, the check is not stopped; a due entry waits while another one runs) and
+  add the found hosts to the check list automatically; known hosts are ignored, hosts that stop answering are removed only by
+  REMOVE OFFLINE HOSTS (below). Every change by a scheduled task is shown in the message line (`scheduled discovery "core": 3 new host(s) ...`) and written to the CSV log as an `#INFO#` row (`Scheduled discovery "core": 3 new host(s) added`, `Scheduled remove offline hosts "weekly": 2 host(s) removed ...`), so it shows up in the INFO section of the report. Scheduled runs use their own RATE (default 200 pps, via jump host max 2 fping processes). SAVE HOSTS
+  FILE writes every entry as an option line, which restarts the schedule at start-up:
+  `opt: -dj "core;10.0.0.0/8,192.168.0.0/16;24;10,240;200;60"` (name; networks; network size; extra probes; pps;
+  minutes, min 5). Option lines are read at start-up; a hosts file or list loaded in the web gui later (ADD HOSTS FILE, drop, ADD/DEL LIST) adds its `-dj` / `-dc` entries too (identical ones are not added twice). The last dialog settings are saved as `opt: -dn ...`, `-dz` (network size), `-dx` (extra probes),
+  `-dp` (rate); `-dn` together with `-dr 60` adds one entry named `options`.
+  **REMOVE OFFLINE HOSTS**: removes the hosts that have been DOWN for at least the given time (minutes / hours /
+  days) from the check list - REMOVE NOW asks first (shows the number of hosts), ADD TO SCHEDULE repeats it with
+  NAME and EVERY as an entry of the same list (`opt: -dc "name;down minutes;every minutes"`, first run after one
+  interval). The down time counts from the first time eping saw the host not UP (a restart starts counting again).
+  A scheduled run is skipped while no host at all is UP (own network down), so the list is never wiped by an outage.
 - Files can also be dropped anywhere on the page (max 16MB, see *Host file format*).
 - Commands acknowledge immediately; a click aborts the running round.
 - **Host popup**: hovering a hostname (after ~350 ms; only the hostname cell, not the rest of the row) shows everything known about it:
@@ -383,6 +422,7 @@ Same bounds as the matching CLI flags (`-lms`/`-lmf` for the last two - see *Out
 | POST | `/api/command` | `{"cmd":"...","value":"..."}` | control (see cmd list below) |
 | POST | `/api/advvalues` | `{"filter":{...}}` | ADV FILTER: values still selectable for a draft selection (same format as `adv_filter`) |
 | POST | `/api/upload` | host list, text | add hosts |
+| POST | `/api/discover` | `{"action":"preview|start|continue|networks|hosts|add|reset|job_save|cleanup_save|down_preview|down_now|job_delete|job_pause|job_run|status|cancel","nets":"10.0.0.0/8","block":"24","offsets":".10,.240","probe_only":false,"rate":1000,"id":1,"name":"core","every":60}` (`job_save`: `id` omitted = new entry, `every` minutes; `job_delete`/`job_pause`(`on`)/`job_run`: `id`) | HOST MANAGER window; every answer carries `status` (state idle/running/probed/done/cancelled/error, phase, done/total, blocks, active, found, log) |
 | POST | `/api/jumphost` | `{"action":"info|test|trust|connect|local","host":...,"port":...,"user":...,"secret":...,"hostkey":"ask|accept-new|off","key":...}` | JUMPHOST window (see *SSH source (JUMPHOST)*) |
 
 `cmd` values: `up_only`, `set_filter`, `addr_mode`, `get_names`, `match_filter`,
@@ -495,6 +535,13 @@ Hard-enforced at startup and live via ADV OPTIONS (`-web` only), same bounds.
 | `-wv` | — | off | CLI + read-only web view |
 | `-port` | — | 8080 | http port |
 | `-bind` | — | 0.0.0.0 | bind address |
+| `-dn` | `--discover_nets` | — | SMART SCAN networks (CIDR, comma separated) |
+| `-dz` | `--discover_size` | 24 | SMART SCAN network size |
+| `-dx` | `--discover_probes` | — | SMART SCAN extra probes (last octet) |
+| `-dp` | `--discover_rate` | 0 | SMART SCAN pps (1000 manual / 200 scheduled) |
+| `-dr` | `--discover_repeat` | 0 | with `-dn`: add a scheduled discovery every x minutes (min 5) |
+| `-dj` | `--discover_job` | — | scheduled discovery `"name;nets;size;probes;pps;minutes"` (repeatable) |
+| `-dc` | `--discover_cleanup` | — | scheduled REMOVE OFFLINE HOSTS `"name;down minutes;every minutes"` (repeatable) |
 
 ## Logging
 
