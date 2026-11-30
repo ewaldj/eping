@@ -7,7 +7,7 @@
 # I knew how it worked.
 # Now, only god knows it!
 # - - - - - - - - - - - - - - - - - - - - - - - -
-VERSION = '5.21'
+VERSION = '5.22'
 version = VERSION  # legacy alias (kept for existing references)
 
 # --- scaling limits ---
@@ -4034,7 +4034,7 @@ _DISC_IP_RE    = re.compile(r'^\d{1,3}(?:\.\d{1,3}){3}$')
 _disc_lock = threading.Lock()
 _disc = {'state': 'idle', 'phase': '', 'done': 0, 'total': 0, 'blocks': 0, 'active': 0, 'found': 0,
          'error': '', 'cancel': False, 't0': 0.0, 't1': 0.0, 'log': [], 'procs': [], 'added': 0,
-         'hosts': [], 'sched': False, '_alive': set(), '_act': [], '_iv': 1, '_workers': 4, 'stopping': False, 'pt0': 0.0, '_actn': {}}
+         'hosts': [], 'sched': False, '_alive': set(), '_act': [], '_iv': 1, '_workers': 4, 'stopping': False, 'pt0': 0.0, '_actn': {}, '_run': {}}
 
 
 def disc_parse_nets(text):
@@ -4159,7 +4159,9 @@ def _disc_fping(addrs, retries, iv):
 
 def _disc_parallel(ranges, retries, iv, workers, on_alive):
     """Scan ranges with 'workers' fping processes; on_alive(set) is called per finished chunk."""
-    gen = _disc_chunks(ranges, DISC_CHUNK_SSH if ssh_target else DISC_CHUNK)
+    # one fping run should last a few seconds (the progress moves with every finished chunk): size follows the send interval
+    size = DISC_CHUNK_SSH if ssh_target else min(DISC_CHUNK, max(20, int(3000.0 / max(1, iv))))
+    gen = _disc_chunks(ranges, size)
 
     def worker():
         while True:
@@ -4169,14 +4171,19 @@ def _disc_parallel(ranges, retries, iv, workers, on_alive):
                 chunk = next(gen, None)
             if chunk is None:
                 return
+            tok = object()
+            with _disc_lock:                            # running chunks count partly (time based) in disc_status()
+                _disc.setdefault('_run', {})[tok] = (time.time(), len(chunk), (retries + 1) * (len(chunk) * iv / 1000.0 + 0.4))
             try:
                 alive = _disc_fping([str(ipaddress.IPv4Address(x)) for x in chunk], retries, iv)
             except OSError as e:
                 with _disc_lock:
+                    _disc.get('_run', {}).pop(tok, None)
                     _disc['error'] = ('fping failed: %s' % e) if not ssh_target else str(e)
                     _disc['cancel'] = True
                 return
             with _disc_lock:
+                _disc.get('_run', {}).pop(tok, None)
                 on_alive(alive)
                 _disc['done'] += len(chunk)
 
@@ -4393,7 +4400,7 @@ def disc_start(nets_text, block_bits, offsets_text, rate, probe_only=False, auto
     with _disc_lock:
         _disc.update(state='running', phase='probe', sched=bool(auto), done=0, total=0, blocks=0, active=0, found=0, error='',
                      cancel=False, stopping=False, t0=time.time(), t1=0.0, log=[], added=0, hosts=[], _alive=set(),
-                     _act=[], _actn={}, pt0=time.time())
+                     _act=[], _actn={}, _run={}, pt0=time.time())
         _disc_rep.update(auto=bool(auto), cur=job if auto else None)
     threading.Thread(target=disc_run, args=(nets, block_bits, offsets, rate, bool(probe_only) and not noprobe, bool(noprobe)), daemon=True).start()
     return True, ''
@@ -4715,6 +4722,11 @@ def disc_status():
     with _disc_lock:
         d = dict(_disc)
         d['log'] = list(_disc['log'])[-40:]
+        run = d.pop('_run', None) or {}
+        if d['state'] == 'running' and d.get('total'):      # chunks still in flight count with their elapsed share
+            now = time.time()
+            part = sum(n * min(0.95, (now - t0) / max(0.1, exp)) for t0, n, exp in list(run.values()))
+            d['done'] = min(d['total'] - 1, d['done'] + int(part)) if d['total'] > 1 else d['done']
         for k in ('procs', 'cancel', 'hosts', '_alive', '_act', '_actn', '_iv', '_workers'):
             d.pop(k, None)
     end = d['t1'] or time.time()
