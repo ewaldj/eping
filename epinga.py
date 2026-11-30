@@ -6,7 +6,7 @@
 # Streams the CSV row-by-row – RAM usage stays flat even for GB-sized logs
 # - - - - - - - - - - - - - - - - - - - - - - - -
 
-VERSION = '2.52'
+VERSION = '2.53'
 version = VERSION   # legacy alias
 
 import re
@@ -20,6 +20,7 @@ import argparse
 import datetime
 import ipaddress
 import html as html_lib
+import textwrap
 
 import io
 import zipfile
@@ -2564,7 +2565,12 @@ def _print_report_body(args, hosts, host_order, comments, infos):
     if infos:
         for i in infos:
             ts_str = i['ts'].strftime(TS_FMT) if i['ts'] else '?'
-            print(f'  {ts_str}  {col(i["text"], CCYAN)}')
+            # long rows (e.g. the host list of a scheduled discovery) wrap under the text, not under the timestamp
+            pad = ' ' * (len(ts_str) + 4)
+            lines = textwrap.wrap(i['text'], width=max(40, W - len(pad)), break_long_words=False, break_on_hyphens=False) or ['']
+            print(f'  {ts_str}  {col(lines[0], CCYAN)}')
+            for ln in lines[1:]:
+                print(f'{pad}{col(ln, CCYAN)}')
     else:
         print(f'  {col("No info logged.", CDIM)}')
     print()

@@ -313,11 +313,12 @@ Single self-contained page, no external resources.
   state per entry; EDIT / SAVE, PAUSE / RESUME, RUN NOW and DELETE work per entry. The runs go one after the other
   in the background (own fping processes, the check is not stopped; a due entry waits while another one runs) and
   add the found hosts to the check list automatically; known hosts are ignored, hosts that stop answering are removed only by
-  REMOVE OFFLINE HOSTS (below). Every change by a scheduled task is shown in the message line (`scheduled discovery "core": 3 new host(s) ...`) and written to the CSV log as an `#INFO#` row (`Scheduled discovery "core": 3 new host(s) added`, `Scheduled remove offline hosts "weekly": 2 host(s) removed ...`), so it shows up in the INFO section of the report. Scheduled runs use their own RATE (default 200 pps, via jump host max 2 fping processes). SAVE HOSTS
+  REMOVE OFFLINE HOSTS (below). Every change by a scheduled task is shown in the message line (`scheduled discovery "core": 3 new host(s) ...`) and written to the CSV log as an `#INFO#` row that names every host (`Scheduled discovery "core": 3 new host(s) added: 10.0.0.5, 10.0.0.9, ...`, `Scheduled remove offline hosts "weekly": 2 host(s) removed (down for 60 min or more): ...`; max. 1000 hosts per row, epinga wraps long rows), so it shows up in the INFO section of the report. Scheduled runs use their own RATE (default 200 pps, via jump host max 2 fping processes). SAVE HOSTS
   FILE writes every entry as an option line, which restarts the schedule at start-up:
   `opt: -dj "core;10.0.0.0/8,192.168.0.0/16;24;10,240;200;60"` (name; networks; network size; extra probes; pps;
   minutes, min 5). Option lines are read at start-up; a hosts file or list loaded in the web gui later (ADD HOSTS FILE, drop, ADD/DEL LIST) adds its `-dj` / `-dc` entries too (identical ones are not added twice). The last dialog settings are saved as `opt: -dn ...`, `-dz` (network size), `-dx` (extra probes),
   `-dp` (rate); `-dn` together with `-dr 60` adds one entry named `options`.
+  **DISABLE PROBES** (checkbox, also per scheduled entry): skips phase 1 and scans every address of every network (slower, but finds hosts in networks that answer neither on `.1` nor on `.254`); only hosts that answer are added. Limit 2,000,000 addresses. In option lines it is the 7th field: `opt: -dj "core;10.0.0.0/16;24;;200;60;noprobe"`.
   **REMOVE OFFLINE HOSTS**: removes the hosts that have been DOWN for at least the given time (minutes / hours /
   days) from the check list - REMOVE NOW asks first (shows the number of hosts), ADD TO SCHEDULE repeats it with
   NAME and EVERY as an entry of the same list (`opt: -dc "name;down minutes;every minutes"`, first run after one

@@ -7,7 +7,7 @@
 # I knew how it worked.
 # Now, only god knows it!
 # - - - - - - - - - - - - - - - - - - - - - - - -
-VERSION = '5.19'
+VERSION = '5.21'
 version = VERSION  # legacy alias (kept for existing references)
 
 # --- scaling limits ---
@@ -3264,6 +3264,18 @@ def write_log_comment(logging_enabled, logfile_file_name, comment_text, tz_offse
     comment_add(ts - datetime.timedelta(hours=tz_offset or 0), comment_text)
     return True
 
+INFO_HOSTS_MAX = 1000    # most hosts named in one #INFO# row (a /16 added by hand must not blow up the CSV cell)
+
+
+def host_list_text(hosts):
+    """': h1, h2, ...' for an #INFO# row (capped, see INFO_HOSTS_MAX); '' for no hosts."""
+    hosts = list(hosts)
+    if not hosts:
+        return ''
+    more = len(hosts) - INFO_HOSTS_MAX
+    return ': ' + ', '.join(str(h) for h in hosts[:INFO_HOSTS_MAX]) + (' ... +%d more' % more if more > 0 else '')
+
+
 def write_log_info(logging_enabled, logfile_file_name, info_text, tz_offset=0):
     """Append a timestamped settings-snapshot row to the CSV log (if logging is on).
 
@@ -4215,7 +4227,7 @@ def _disc_scan(blocks_act, alive_p, workers, iv):
     _disc_finish(found, cancelled, err)
 
 
-def disc_run(nets, block_bits, offsets, rate, probe_only=False):
+def disc_run(nets, block_bits, offsets, rate, probe_only=False, noprobe=False):
     import bisect
     try:
         workers = max(4, min(16, int(math.ceil(rate / 500.0))))
@@ -4225,6 +4237,14 @@ def disc_run(nets, block_bits, offsets, rate, probe_only=False):
                 workers = min(workers, DISC_REP_SSH)
         iv      = max(1, int(round(1000.0 * workers / rate)))
         blocks  = disc_blocks(nets, block_bits)
+        if noprobe:                     # DISABLE PROBES: no phase 1, every address of every network is scanned
+            with _disc_lock:
+                _disc.update(phase='', done=0, total=0, blocks=len(blocks), active=len(blocks), found=0, _alive=set(),
+                             _act=list(blocks), _actn={}, _iv=iv, _workers=workers)
+            _disc_log('probes disabled: scanning all %d addresses of %d networks, %d fping x %d pps'
+                      % (sum(c for _s, c in blocks), len(blocks), workers, rate))
+            _disc_scan(list(blocks), set(), workers, iv)
+            return
         starts  = [b[0] for b in blocks]
         probes  = []
         for s, size in blocks:
@@ -4351,16 +4371,16 @@ def disc_networks():
     return {'networks': nets, 'total': len(act)}
 
 
-def disc_preview(nets_text, block_bits, offsets_text):
+def disc_preview(nets_text, block_bits, offsets_text, noprobe=False):
     nets, offsets = disc_parse_nets(nets_text), disc_parse_offsets(offsets_text)
     blocks  = disc_blocks(nets, block_bits)
     nprobes = sum(len(disc_probes(s, size, offsets)) for s, size in blocks[:200000])
     if len(blocks) > 200000:
         nprobes = int(nprobes * len(blocks) / 200000.0)
-    return {'blocks': len(blocks), 'probes': nprobes, 'addresses': sum(n.num_addresses for n in nets)}
+    return {'blocks': len(blocks), 'probes': 0 if noprobe else nprobes, 'addresses': sum(n.num_addresses for n in nets), 'noprobe': bool(noprobe)}
 
 
-def disc_start(nets_text, block_bits, offsets_text, rate, probe_only=False, auto=False, job=None):
+def disc_start(nets_text, block_bits, offsets_text, rate, probe_only=False, auto=False, job=None, noprobe=False):
     nets, offsets = disc_parse_nets(nets_text), disc_parse_offsets(offsets_text)
     if not 8 <= block_bits <= 32:
         return False, 'network size must be /8../32'
@@ -4375,7 +4395,7 @@ def disc_start(nets_text, block_bits, offsets_text, rate, probe_only=False, auto
                      cancel=False, stopping=False, t0=time.time(), t1=0.0, log=[], added=0, hosts=[], _alive=set(),
                      _act=[], _actn={}, pt0=time.time())
         _disc_rep.update(auto=bool(auto), cur=job if auto else None)
-    threading.Thread(target=disc_run, args=(nets, block_bits, offsets, rate, bool(probe_only)), daemon=True).start()
+    threading.Thread(target=disc_run, args=(nets, block_bits, offsets, rate, bool(probe_only) and not noprobe, bool(noprobe)), daemon=True).start()
     return True, ''
 
 
@@ -4474,13 +4494,13 @@ def _disc_sched_loop():
             if job:
                 job['queued'] = False
                 job['next'] = now + job['every']
-                args = (job['nets'], job['bits'], job['offsets'], job['rate'])
+                args = (job['nets'], job['bits'], job['offsets'], job['rate'], bool(job.get('noprobe')))
         for jid, down in cleanups:                      # instant: the main loop does the removal
             with web_lock:
                 web_commands.append(('del_down', '%d:%d' % (down, jid)))
         if not job:
             continue
-        ok, err = disc_start(args[0], args[1], args[2], args[3], False, auto=True, job=job['id'])
+        ok, err = disc_start(args[0], args[1], args[2], args[3], False, auto=True, job=job['id'], noprobe=args[4])
         if not ok:
             with _disc_lock:
                 if 'active' in err:
@@ -4497,18 +4517,20 @@ def _disc_sched_start():
     threading.Thread(target=_disc_sched_loop, daemon=True).start()
 
 
-def disc_job_save(jid, name, nets_text, bits, offsets_text, rate, every):
+def disc_job_save(jid, name, nets_text, bits, offsets_text, rate, every, noprobe=False):
     """Add (jid None) or change a scheduled discovery. every = seconds. Raises ValueError for bad input."""
     nets, offsets = disc_parse_nets(nets_text), disc_parse_offsets(offsets_text)
     if not 8 <= bits <= 32:
         return False, 'network size must be /8../32'
-    disc_blocks(nets, bits)                             # raises ValueError for a too large range
+    blocks = disc_blocks(nets, bits)                    # raises ValueError for a too large range
+    if noprobe and sum(c for _s, c in blocks) > DISC_MAX_SCAN:
+        return False, 'DISABLE PROBES: at most %d addresses (use a smaller range)' % DISC_MAX_SCAN
     every = int(every or 0)
     if every < DISC_REP_MIN:
         return False, 'interval: at least %d minutes' % (DISC_REP_MIN // 60)
     rate = max(MIN_RATE_PPS, min(MAX_RATE_PPS, int(rate or DISC_REP_RATE)))
     f = {'name': re.sub(r'[;"\'\\\r\n\t]+', ' ', str(name or '')).strip()[:40], 'nets': _disc_words(nets_text),
-         'bits': int(bits), 'offsets': _disc_words(offsets_text), 'rate': rate, 'every': every}
+         'bits': int(bits), 'offsets': _disc_words(offsets_text), 'rate': rate, 'every': every, 'noprobe': bool(noprobe)}
     with _disc_lock:
         if jid is None:
             if len(_disc_jobs) >= DISC_JOBS_MAX:
@@ -4585,7 +4607,7 @@ def _disc_jobs_view():
     for j in _disc_jobs:
         running = j['kind'] == 'discover' and _disc['state'] == 'running' and _disc_rep['cur'] == j['id']
         state = 'running' if running else ('queued' if j['queued'] else ('paused' if j['paused'] else 'waiting'))
-        out.append({'kind': j['kind'], 'down': j['down'], 'id': j['id'], 'name': j['name'], 'nets': j['nets'], 'bits': j['bits'], 'offsets': j['offsets'],
+        out.append({'kind': j['kind'], 'down': j['down'], 'id': j['id'], 'name': j['name'], 'nets': j['nets'], 'bits': j['bits'], 'offsets': j['offsets'], 'noprobe': bool(j.get('noprobe')),
                     'rate': j['rate'], 'every': j['every'], 'runs': j['runs'], 'last': j['last'], 'state': state,
                     'paused': j['paused'], 'next_in': max(0, int(j['next'] - now))})
     return out
@@ -4608,7 +4630,8 @@ def disc_opt_lines():
         if j['kind'] == 'cleanup':
             out.append('opt: -dc "%s;%d;%d"' % (j['name'], j['down'] // 60, j['every'] // 60))
         else:
-            out.append('opt: -dj "%s;%s;%d;%s;%d;%d"' % (j['name'], j['nets'], j['bits'], j['offsets'], j['rate'], j['every'] // 60))
+            out.append('opt: -dj "%s;%s;%d;%s;%d;%d%s"' % (j['name'], j['nets'], j['bits'], j['offsets'], j['rate'], j['every'] // 60,
+                                                         ';noprobe' if j.get('noprobe') else ''))
     return out
 
 
@@ -4654,9 +4677,9 @@ def _disc_cleanup_spec(spec):
 
 
 def _disc_job_spec(spec):
-    """One '-dj' value 'name;nets;size;probes;pps;minutes' -> scheduled discovery. Returns '' or an error text.
+    """One '-dj' value 'name;nets;size;probes;pps;minutes[;noprobe]' -> scheduled discovery. Returns '' or an error text.
     An identical entry (same name, networks and interval) is not added twice."""
-    f = (str(spec).split(';') + [''] * 6)[:6]
+    f = (str(spec).split(';') + [''] * 7)[:7]
     try:
         every = int(float(f[5] or 0) * 60)
         nets  = _disc_words(f[1])
@@ -4664,7 +4687,7 @@ def _disc_job_spec(spec):
             if any(j['kind'] == 'discover' and j['name'] == f[0].strip() and j['nets'] == nets and j['every'] == every
                    for j in _disc_jobs):
                 return ''
-        ok, e = disc_job_save(None, f[0], f[1], int(f[2] or 24), f[3], int(f[4] or 0), every)
+        ok, e = disc_job_save(None, f[0], f[1], int(f[2] or 24), f[3], int(f[4] or 0), every, f[6].strip().lower() in ('1', 'noprobe', 'yes'))
         return '' if ok else f[0] + ': ' + e
     except (ValueError, TypeError) as e:
         return f[0] + ': ' + str(e)
@@ -5151,6 +5174,7 @@ WEB_INDEX_HTML = r"""<!DOCTYPE html>
         <label style="font-size:12px;color:var(--dim)">NETWORK SIZE<br><select id="discBlock" title="Phase 1 pings the first and last usable address of every network of this size (/24: .1 and .254)" style="margin-top:3px"></select></label>
         <label style="font-size:12px;color:var(--dim)">EXTRA PROBES (optional)<br><input type="text" id="discOffsets" title="Extra phase-1 probes (last octet), e.g. .10, .240" placeholder=".10, .240" style="margin-top:3px;width:170px"></label>
         <label style="font-size:12px;color:var(--dim)">RATE (pps)<br><input type="text" id="discRate" title="Packets per second of a manual run" value="1000" style="margin-top:3px;width:80px;min-width:0"></label>
+        <label style="font-size:12px;color:var(--dim);align-self:flex-end;padding-bottom:4px"><input type="checkbox" id="discNoProbe" title="Skip phase 1: scan every address of every network (slower, finds hosts in networks without .1 / .254) - only the hosts that answer are added" style="vertical-align:middle"> DISABLE PROBES</label>
         <label style="font-size:12px;color:var(--dim);align-self:flex-end;padding-bottom:4px"><input type="checkbox" id="discProbeOnly" title="Stop after phase 1, then SHOW NETWORKS / SCAN NETWORKS" style="vertical-align:middle"> STOP AFTER PROBE</label>
       </div>
       <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:8px;align-items:flex-end">
@@ -6688,7 +6712,7 @@ function discJobNext(j){
 function discJobsPaint(){
   var box = document.getElementById('discJobs');
   document.getElementById('discSchedHead').textContent = 'SCHEDULED TASKS (' + discJobs.length + ')';
-  var key = JSON.stringify(discJobs.map(function(j){ return [j.id, j.kind, j.down, j.name, j.nets, j.bits, j.offsets, j.rate, j.every, j.runs, j.last, j.state]; }));
+  var key = JSON.stringify(discJobs.map(function(j){ return [j.id, j.kind, j.down, j.name, j.nets, j.bits, j.offsets, j.noprobe, j.rate, j.every, j.runs, j.last, j.state]; }));
   if(key === discJobsKey){
     var sp = box.querySelectorAll('.jn');
     for(var i = 0; i < sp.length && i < discJobs.length; i++) sp[i].textContent = discJobNext(discJobs[i]);
@@ -6708,7 +6732,7 @@ function discJobsPaint(){
     }
     t.appendChild(document.createTextNode(j.kind === 'cleanup'
       ? (j.name + ' - remove DOWN for ' + discDownText(j.down / 60) + ' - ' + discEveryText(j.every / 60) + ' - ' + j.runs + 'x')
-      : (j.name + ' - ' + j.nets + ' /' + j.bits + (j.offsets ? ' +' + j.offsets : '') + ' - ' + discEveryText(j.every / 60) + ' - ' + j.rate + ' pps - ' + j.runs + 'x')));
+      : (j.name + ' - ' + j.nets + ' /' + j.bits + (j.noprobe ? ' (no probes)' : (j.offsets ? ' +' + j.offsets : '')) + ' - ' + discEveryText(j.every / 60) + ' - ' + j.rate + ' pps - ' + j.runs + 'x')));
     row.appendChild(t);
     var n = document.createElement('div'); n.style.color = 'var(--dim)';
     var sn = document.createElement('span'); sn.className = 'jn'; sn.textContent = discJobNext(j);
@@ -6743,6 +6767,7 @@ function discJobEdit(j){
   document.getElementById('discNets').value = j.nets.split(',').join('\n');
   document.getElementById('discBlock').value = j.bits;
   document.getElementById('discOffsets').value = j.offsets.split(',').join(', ');
+  document.getElementById('discNoProbe').checked = !!j.noprobe; discNoProbeSync();
   document.getElementById('discRepRate').value = j.rate;
   var sel = document.getElementById('discEvery'), m = String(j.every / 60), found = false, i;
   for(i = 0; i < sel.options.length; i++) if(sel.options[i].value === m) found = true;
@@ -6850,7 +6875,7 @@ function discClearView(){
 }
 function discFields(action){
   return {action: action, nets: document.getElementById('discNets').value, block: document.getElementById('discBlock').value,
-          offsets: document.getElementById('discOffsets').value, probe_only: document.getElementById('discProbeOnly').checked, rate: parseInt(document.getElementById('discRate').value, 10) || 0};
+          offsets: document.getElementById('discOffsets').value, probe_only: document.getElementById('discProbeOnly').checked, noprobe: document.getElementById('discNoProbe').checked, rate: parseInt(document.getElementById('discRate').value, 10) || 0};
 }
 function discPreview(){
   clearTimeout(discPrevTimer);
@@ -6858,7 +6883,7 @@ function discPreview(){
     var info = document.getElementById('discInfo');
     if(!document.getElementById('discNets').value.trim()){ info.textContent = ''; return; }
     discCall(discFields('preview')).then(function(j){
-      info.textContent = j.ok ? (j.addresses + ' addresses, ' + j.blocks + ' networks, about ' + j.probes + ' probes in phase 1') : j.error;
+      info.textContent = j.ok ? (j.addresses + ' addresses, ' + j.blocks + ' networks, ' + (j.noprobe ? 'probes disabled: all addresses are scanned' : 'about ' + j.probes + ' probes in phase 1')) : j.error;
       info.style.color = j.ok ? 'var(--dim)' : 'var(--down,#f85149)';
       discPaint(j.status);
     }).catch(function(){});
@@ -6890,6 +6915,13 @@ document.getElementById('discRfc').addEventListener('change', function(){
 document.getElementById('discNets').addEventListener('input', discRfcSync);
 ['discNets','discOffsets'].forEach(function(id){ document.getElementById(id).addEventListener('input', discPreview); });
 document.getElementById('discBlock').addEventListener('change', discPreview);
+function discNoProbeSync(){
+  var on = document.getElementById('discNoProbe').checked;
+  document.getElementById('discOffsets').disabled = on;
+  document.getElementById('discProbeOnly').disabled = on;
+  if(on) document.getElementById('discProbeOnly').checked = false;
+}
+document.getElementById('discNoProbe').addEventListener('change', function(){ discNoProbeSync(); discPreview(); });
 document.getElementById('discStartBtn').onclick = function(){
   discClearView();
   discCall(discFields('start')).then(function(j){
@@ -9441,7 +9473,7 @@ class EpingWebHandler(http.server.BaseHTTPRequestHandler):
                 bits = int(str(req.get('block', '24')).lstrip('/') or 24)
                 if action == 'start':
                     ok, err = disc_start(str(req.get('nets', '')), bits, str(req.get('offsets', '')), req.get('rate'),
-                                         bool(req.get('probe_only')))
+                                         bool(req.get('probe_only')), noprobe=bool(req.get('noprobe')))
                     res = {'ok': ok, 'error': err}
                 elif action == 'continue':
                     sel = req.get('selected')
@@ -9464,7 +9496,7 @@ class EpingWebHandler(http.server.BaseHTTPRequestHandler):
                     jid = req.get('id')
                     ok, err = disc_job_save(int(jid) if jid not in (None, '') else None, str(req.get('name', '')),
                                             str(req.get('nets', '')), bits, str(req.get('offsets', '')), req.get('rate'),
-                                            int(float(req.get('every') or 0) * 60))
+                                            int(float(req.get('every') or 0) * 60), bool(req.get('noprobe')))
                     res = {'ok': ok, 'error': err}
                 elif action == 'cleanup_save':
                     jid = req.get('id')
@@ -9494,7 +9526,7 @@ class EpingWebHandler(http.server.BaseHTTPRequestHandler):
                         disc_job_run(jid)
                     res = {'ok': True}
                 elif action == 'preview':
-                    res = dict(disc_preview(str(req.get('nets', '')), bits, str(req.get('offsets', ''))), ok=True)
+                    res = dict(disc_preview(str(req.get('nets', '')), bits, str(req.get('offsets', '')), bool(req.get('noprobe'))), ok=True)
                 else:
                     res = {'ok': True}
             except (ValueError, TypeError) as e:
@@ -10417,13 +10449,16 @@ def run_web_mode(original_hosts_list, host_state, args, logfile_file_name,
                                            'ADD -f (uploaded, ' + str(added) + ' host(s))', tz_offset)
             elif cmd == 'del_down':
                 # REMOVE DOWN HOSTS (DISCOVER window, manual or scheduled): value 'seconds:jobid'
+                _dd_before = list(active_hosts_list)
                 message, removed, _dsec = apply_del_down(value, active_hosts_list, original_hosts_list, up_seen, down_streak)
                 if removed:
+                    _dd_now = set(active_hosts_list)
+                    _dd_txt = host_list_text(h for h in _dd_before if h not in _dd_now)
                     _djn = disc_job_name(_djob_of(value))
                     write_log_info(args.disable_logging, logfile_file_name,
-                                   ('Scheduled remove offline hosts "%s": %d host(s) removed (down for %d min or more)'
-                                    % (_djn, removed, _dsec // 60)) if _djn
-                                   else 'DEL down (%d host(s), down for %d min or more)' % (removed, _dsec // 60), tz_offset)
+                                   ('Scheduled remove offline hosts "%s": %d host(s) removed (down for %d min or more)%s'
+                                    % (_djn, removed, _dsec // 60, _dd_txt)) if _djn
+                                   else 'DEL down (%d host(s), down for %d min or more)%s' % (removed, _dsec // 60, _dd_txt), tz_offset)
             elif cmd in ('add_list', 'del_list'):
                 lst_stats = {}
                 _lbl, value = split_sched_label(value)
@@ -10453,7 +10488,8 @@ def run_web_mode(original_hosts_list, host_state, args, logfile_file_name,
                             pending_add_hosts |= (set(lst_hosts) - before_active)
                             message += ' - please wait, pinging ...'
                             write_log_info(args.disable_logging, logfile_file_name,
-                                           ('Scheduled discovery "%s": %d new host(s) added' % (_lbl, added)) if _lbl
+                                           ('Scheduled discovery "%s": %d new host(s) added%s'
+                                            % (_lbl, added, host_list_text(h for h in active_hosts_list if h not in before_active))) if _lbl
                                            else 'ADD list (' + str(added) + ' host(s))', tz_offset)
                 else:
                     removed = remove_hosts_from(lst_hosts, active_hosts_list,
@@ -11251,7 +11287,7 @@ if __name__=='__main__':
                 "# opt: -dx 10,240                   # SMART SCAN extra probes (last octet)\n",
                 "# opt: -dp 200                      # SMART SCAN packets per second\n",
                 "# opt: -dr 60                       # SMART SCAN with -dn: repeat every x minutes, new hosts are added\n",
-                "# opt: -dj \"core;10.0.0.0/8;24;10,240;200;60\"  # scheduled SMART SCAN: name;nets;size;probes;pps;minutes\n",
+                "# opt: -dj \"core;10.0.0.0/8;24;10,240;200;60[;noprobe]\"  # scheduled SMART SCAN: name;nets;size;probes;pps;minutes[;noprobe = DISABLE PROBES]\n",
                 "# opt: -dc \"clean;10080;60\"          # scheduled REMOVE DOWN HOSTS: name;down minutes;every minutes\n",
                 "# opt: -web                         # start the web gui instead of the CLI\n",
                 "# opt: -wv                          # CLI mode plus a read-only web view\n",
@@ -12444,7 +12480,8 @@ if __name__=='__main__':
                         pending_add_hosts |= (set(lst_hosts) - before_active)
                         message += ' - please wait, pinging ...'
                         write_log_info(args.disable_logging, logfile_file_name,
-                                       ('Scheduled discovery "%s": %d new host(s) added' % (_lbl, added)) if _lbl
+                                       ('Scheduled discovery "%s": %d new host(s) added%s'
+                                        % (_lbl, added, host_list_text(h for h in active_hosts_list if h not in before_active))) if _lbl
                                        else 'ADD list (' + str(added) + ' host(s))', tz_offset)
             else:
                 removed = remove_hosts_from(lst_hosts, active_hosts_list,
