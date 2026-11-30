@@ -324,6 +324,7 @@ Single self-contained page, no external resources.
   NAME and EVERY as an entry of the same list (`opt: -dc "name;down minutes;every minutes"`, first run after one
   interval). The down time counts from the first time eping saw the host not UP (a restart starts counting again).
   A scheduled run is skipped while no host at all is UP (own network down), so the list is never wiped by an outage.
+  A host that leaves the check list (DELETE, DEL LIST, CLEAR, REMOVE OFFLINE HOSTS ...) gets a `<state> -> REMOVED` row in the CSV log and, when it comes back, a `REMOVED -> <state>` row. epinga counts that time as *not monitored* (grey gap in the timeline, `Unmonitored` in the statistics, not part of uptime / downtime / total span), so a host that was removed and added again is no longer rated wrongly.
 - Files can also be dropped anywhere on the page (max 16MB, see *Host file format*).
 - Commands acknowledge immediately; a click aborts the running round.
 - **Host popup**: hovering a hostname (after ~350 ms; only the hostname cell, not the rest of the row) shows everything known about it:

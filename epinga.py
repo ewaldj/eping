@@ -6,7 +6,7 @@
 # Streams the CSV row-by-row – RAM usage stays flat even for GB-sized logs
 # - - - - - - - - - - - - - - - - - - - - - - - -
 
-VERSION = '2.53'
+VERSION = '2.54'
 version = VERSION   # legacy alias
 
 import re
@@ -195,13 +195,14 @@ class HostStats:
     __slots__ = ('first_ts', 'last_ts', 'current_state', 'prev_ts',
                  'rtt_min', 'rtt_max', 'rtt_sum', 'rtt_cnt',
                  'time_up', 'time_down', 'time_nodns',
-                 'changes', 'no_of_changes', 'ip', 'ip_hist', 'meta', 'gaps', 'gap_total')
+                 'changes', 'no_of_changes', 'ip', 'ip_hist', 'meta', 'gaps', 'gap_total', 'last_real')
 
     def __init__(self, ts, state, ip=''):
         self.first_ts      = ts
         self.last_ts       = ts
         self.prev_ts       = ts
         self.current_state = state
+        self.last_real     = state       # last state that is not REMOVED (host taken off the check list)
         self.rtt_min       = float('inf')
         self.rtt_max       = float('-inf')
         self.rtt_sum       = 0.0
@@ -233,9 +234,15 @@ class HostStats:
         if prev_state != cur_state:
             delta = ts - self.prev_ts if ts and self.prev_ts else datetime.timedelta(0)
             self._add_time(prev_state, delta)
+            if prev_state == 'REMOVED' and delta > datetime.timedelta(0):
+                # eping took the host off the check list and added it again: not monitored in between
+                self.gaps.append((self.prev_ts, ts))
+                self.gap_total += delta
             self.changes.append((ts, prev_state, cur_state))
             self.prev_ts       = ts
             self.current_state = cur_state
+            if cur_state != 'REMOVED':
+                self.last_real = cur_state
 
         self.last_ts = ts
 
@@ -354,7 +361,12 @@ class HostStats:
         # PREVIOUS_STATE/CURRENT_STATE per row. Independent of the device-side
         # NO_OF_CHANGES counter, which eping.py's 'zero' command can reset
         # mid-log, making the raw counter unreliable for classification.
-        return len(self.changes)
+        return sum(1 for _t, a, b in self.changes if a != 'REMOVED' and b != 'REMOVED')
+
+    @property
+    def shown_state(self):
+        # a host that was finally removed keeps its last real state in the lists
+        return self.last_real if self.current_state == 'REMOVED' else self.current_state
 
 
 # inventory columns eping.py 3.62+ appends to each log row: report key -> log column
@@ -566,6 +578,7 @@ def state_col(state):
     if state == 'UP':      return col(state.center(6), CGREEN)
     if state == 'DOWN':    return col(state.center(6), CRED)
     if state == 'NO-DNS':  return col(state.center(6), CRED)
+    if state == 'REMOVED': return col(state.center(7), CDIM)
     return state.center(6)
 
 def fmt_td(td):
@@ -623,9 +636,10 @@ def print_host(hostname, s, show_changes, comments=None):
 
     print(f'  Uptime  [{up_bar}] {col(f"{up_pct:.2f} %", pct_colour)}'
           f'  ↑ {fmt_td(s.time_up)}  ↓ {fmt_td(s.time_down + s.time_nodns)}'
-          f'  span: {fmt_td(s.total_span)}')
+          f'  span: {fmt_td(s.total_span)}'
+          + (f'  not monitored: {fmt_td(s.gap_total)}' if s.gap_total else ''))
 
-    final_state = s.current_state
+    final_state = s.shown_state
     print(f'  State changes: {s.real_changes}'
           f'  │  Final state: {state_col(final_state)}'
           f'  │  Log: {s.first_ts.strftime(TS_FMT) if s.first_ts else "?"}'
@@ -662,9 +676,9 @@ def print_summary(hosts, host_order, sort_by='name'):
     for h in host_order:
         s = hosts[h]
         if s.real_changes == 0:
-            if   s.current_state == 'UP':     always_up.append(h)
-            elif s.current_state == 'DOWN':   always_down.append(h)
-            elif s.current_state == 'NO-DNS': always_nodns.append(h)
+            if   s.shown_state == 'UP':     always_up.append(h)
+            elif s.shown_state == 'DOWN':   always_down.append(h)
+            elif s.shown_state == 'NO-DNS': always_nodns.append(h)
         else:
             flapping.append(h)
 
@@ -703,7 +717,7 @@ def print_summary(hosts, host_order, sort_by='name'):
 
         # category separator when sorting by flapping
         if sort_by == 'flapping':
-            cat = 'flap' if s.real_changes > 0 else s.current_state
+            cat = 'flap' if s.real_changes > 0 else s.shown_state
             if cat != prev_cat:
                 if prev_cat is not None:
                     hr('·')
@@ -717,7 +731,7 @@ def print_summary(hosts, host_order, sort_by='name'):
         noc        = str(s.real_changes)
         noc_col    = CORANGE if s.real_changes > 0 else CDIM
 
-        line = (f'  {h:<{col_h}} {state_col(s.current_state):^{col_st}}'
+        line = (f'  {h:<{col_h}} {state_col(s.shown_state):^{col_st}}'
                 f' {col(f"{up_pct:8.2f} %", pct_colour)}'
                 f'  {min_rtt:>{col_rt}}  {avg_rtt:>{col_rt}}  {max_rtt:>{col_rt}}'
                 f'  {col(noc.rjust(col_ch), noc_col)}')
@@ -752,7 +766,7 @@ def build_report_data(hosts, host_order, filename, rows_read, base='', comments=
         initial_state = s.changes[0][1] if s.changes else s.current_state
         rows.append({
             'name':          h,
-            'state':         s.current_state,
+            'state':         s.shown_state,
             'initial_state': initial_state,
             'uptime':        round(s.uptime_pct, 2),
             'rtt_min':       round(s.rtt_min, 2) if s.has_rtt else None,
@@ -772,6 +786,7 @@ def build_report_data(hosts, host_order, filename, rows_read, base='', comments=
             'time_up':       fmt_td(s.time_up),
             'time_down':     fmt_td(s.time_down + s.time_nodns),
             'span':          fmt_td(s.total_span),
+            'gap_time':      fmt_td(s.gap_total) if s.gap_total else '',
             'first_ts':      s.first_ts.strftime(TS_FMT) if s.first_ts else '',
             'last_ts':       s.last_ts.strftime(TS_FMT)  if s.last_ts  else '',
             'gaps': [[a.strftime(TS_FMT), b.strftime(TS_FMT)] for a, b in s.gaps],
@@ -1426,6 +1441,7 @@ function buildTimeline(h) {{
   const segHtml = draw.map(seg => {{
     const l = ((seg.start - G_START) / G_SPAN * 100).toFixed(3);
     const w = ((seg.end   - seg.start) / G_SPAN * 100).toFixed(3);
+    if (seg.state === 'REMOVED') return '';       // host was off the check list: nothing to draw
     const c = seg.state === 'UP' ? '#3fb950'
             : seg.state === 'NO-DNS' ? '#d29922' : '#f85149';
     return `<div style="position:absolute;left:${{l}}%;width:${{w}}%;height:100%;background:${{c}}"></div>`;
@@ -1563,8 +1579,8 @@ function buildDetail(h) {{
             <span class="comment-event-text">${{escHtml(e.text)}}</span>
           </div>`;
         }}
-        const fc = e.frm === 'UP' ? 'var(--green)' : 'var(--red)';
-        const tc = e.to  === 'UP' ? 'var(--green)' : 'var(--red)';
+        const fc = e.frm === 'UP' ? 'var(--green)' : (e.frm === 'REMOVED' ? 'var(--dim)' : 'var(--red)');
+        const tc = e.to  === 'UP' ? 'var(--green)' : (e.to  === 'REMOVED' ? 'var(--dim)' : 'var(--red)');
         return `<div class="event">
           <span class="ts">${{escHtml(e.ts)}}</span>
           <span style="color:${{fc}}">${{escHtml(e.frm)}}</span>
@@ -1595,6 +1611,7 @@ function buildDetail(h) {{
         <div class="kv"><span class="k">Uptime</span><span class="v">${{escHtml(h.time_up)}}</span></div>
         <div class="kv"><span class="k">Downtime</span><span class="v">${{escHtml(h.time_down)}}</span></div>
         <div class="kv"><span class="k">Total span</span><span class="v">${{escHtml(h.span)}}</span></div>
+        ${{ h.gap_time ? `<div class="kv"><span class="k">Unmonitored</span><span class="v">${{escHtml(h.gap_time)}}</span></div>` : '' }}
         <div class="kv"><span class="k">First seen</span><span class="v">${{escHtml(h.first_ts)}}</span></div>
         <div class="kv"><span class="k">Last seen</span><span class="v">${{escHtml(h.last_ts)}}</span></div>
         ${{rttHtml}}

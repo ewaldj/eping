@@ -7,7 +7,7 @@
 # I knew how it worked.
 # Now, only god knows it!
 # - - - - - - - - - - - - - - - - - - - - - - - -
-VERSION = '5.23'
+VERSION = '5.24'
 version = VERSION  # legacy alias (kept for existing references)
 
 # --- scaling limits ---
@@ -559,6 +559,8 @@ _source_fail_reason = ''  # set by a failed ssh run during the current round
 _source_down  = False
 _source_alert = ''         # visible error text while the ssh source is down
 DEBUG_EVENTS = False       # -debug: engine / slow round comments in the log
+_host_events = []         # hosts that left the check list: (time, host, state, changes, ip) -> '<state> -> REMOVED' CSV rows (update_host_state)
+_removed_hosts = set()    # hosts with such a row: their next first row is logged as 'REMOVED -> <state>' (epinga: not monitored in between)
 _source_events = []       # pending comment texts (JUMPHOST OFFLINE / ONLINE, SOURCE SWITCH), written by update_host_state()
 _ssh_pending  = None      # None = no change, False = switch to local, SshCfg = switch to it
 _ssh_lock     = threading.Lock()
@@ -2534,6 +2536,7 @@ def apply_ip_only_on(original_hosts_list, active_hosts_list, host_state, up_seen
             for lst in (original_hosts_list, active_hosts_list):
                 if h in lst:
                     lst.remove(h)
+            note_hosts_removed([h], host_state)
             host_state.pop(h, None)
             host_last_up.pop(h, None)
             host_down_since.pop(h, None)
@@ -2981,10 +2984,21 @@ def add_hosts_to(new_hosts, active_list, original_list, max_total=MAX_TOTAL_HOST
             original_list.append(h); original_set.add(h)
     return added, ''
 
+def note_hosts_removed(hosts, host_state):
+    """Queue a REMOVED row for every host that has a state (call before the state is dropped)."""
+    now = get_date_time()
+    for h in list(hosts):
+        st = host_state.get(h)
+        if st and len(_host_events) < 200000:
+            _host_events.append((now, h, str(st[1]).replace(' ', ''), st[5], st[8] if len(st) > 8 else ''))
+            _removed_hosts.add(h)
+
+
 def remove_hosts_from(targets, active_list, original_list, host_state):
     """Remove hosts from the active list, the reference list and the state dict."""
     tset    = set(targets)
     removed = sum(1 for h in active_list if h in tset)
+    note_hosts_removed(tset, host_state)
     active_list[:]   = [h for h in active_list   if h not in tset]
     original_list[:] = [h for h in original_list if h not in tset]
     for h in tset:
@@ -3046,6 +3060,7 @@ def prune_dropped_hosts(dropped, host_state, up_seen, down_streak):
     then reappearing later (e.g. a rescan of the same IP-only source) got tracked
     under a fresh identity while its real history sat orphaned in these dicts, which
     is how logging ended up showing it as a brand-new host with no history."""
+    note_hosts_removed(dropped, host_state)
     for h in dropped:
         host_state.pop(h, None)
         host_last_up.pop(h, None)
@@ -3121,6 +3136,23 @@ def update_host_state(host_state, fping_result_data_sorted, tz_offset,
     while _source_events:
         _ev = _source_events.pop(0)
         write_log_comment(logging_enabled, logfile_file_name, _ev[1], tz_offset, now_str=_ev[0])   # time of the event, not of the write   # shown in the report's comment timeline
+    if _host_events:                                    # hosts removed since the last round: '<state> -> REMOVED'
+        _evs = _host_events[:]
+        del _host_events[:]
+        if logging_enabled:
+            try:
+                with open(logfile_file_name, 'a', encoding='UTF8', newline='') as _f:
+                    _w = csv.writer(_f)
+                    for _when, _h, _prev, _chg, _ip in _evs:
+                        _ts = datetime.datetime.strptime(_when, "%d/%m/%Y %H:%M:%S")
+                        if tz_offset:
+                            _ts = _ts + datetime.timedelta(hours=tz_offset)
+                        _w.writerow([_ts, _h, _prev, 'REMOVED', '', _chg, '', 0, _ip]
+                                    + list(host_meta.get(_h) or host_meta.get(_ip) or _EMPTY_META) + [SOURCE_LABEL])
+            except OSError:
+                pass
+        else:
+            _removed_hosts.difference_update(e[1] for e in _evs)     # nothing logged: no REMOVED -> row later either
     if down_streak is None:
         down_streak = {}
     # process in real chronological order (not the IP/hostname sort order the caller
@@ -3220,7 +3252,11 @@ def update_host_state(host_state, fping_result_data_sorted, tz_offset,
 
         # logging - the file is opened once per round (see log_fh below), not per row
         if writer is not None:
-            writer.writerow([timestamp, hostname, old_state.replace(' ', ''),
+            _lp = old_state
+            if hostname in _removed_hosts:                  # back after a removal: epinga does not count the gap
+                _lp = 'REMOVED'
+                _removed_hosts.discard(hostname)
+            writer.writerow([timestamp, hostname, _lp.replace(' ', ''),
                              new_state.replace(' ', ''), rtt, changes, change_ts, tbd,
                              resolved_ip]
                             + list(host_meta.get(hostname) or host_meta.get(resolved_ip)
@@ -10695,6 +10731,7 @@ def run_web_mode(original_hosts_list, host_state, args, logfile_file_name,
             elif cmd == 'clear':
                 active_hosts_list   = []
                 original_hosts_list[:] = []
+                note_hosts_removed(list(host_state), host_state)
                 host_state.clear()
                 host_last_up.clear()
                 host_down_since.clear()
@@ -12562,6 +12599,7 @@ if __name__=='__main__':
         elif bcmd == 'clear':
             active_hosts_list[:]   = []
             original_hosts_list[:] = []
+            note_hosts_removed(list(host_state), host_state)
             host_state.clear()
             host_last_up.clear()
             host_down_since.clear()
@@ -13298,6 +13336,7 @@ if __name__=='__main__':
         elif cmd == 'CLEAR':
             active_hosts_list   = []
             original_hosts_list = []
+            note_hosts_removed(list(host_state), host_state)
             host_state.clear()
             host_last_up.clear()
             host_down_since.clear()
