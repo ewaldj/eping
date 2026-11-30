@@ -7,7 +7,7 @@
 # I knew how it worked.
 # Now, only god knows it!
 # - - - - - - - - - - - - - - - - - - - - - - - -
-VERSION = '5.22'
+VERSION = '5.23'
 version = VERSION  # legacy alias (kept for existing references)
 
 # --- scaling limits ---
@@ -7331,7 +7331,7 @@ document.getElementById('btnPause').onclick = function(){ post('pause', pausedOn
 document.getElementById('selGenReport').onchange = function(){
   var what = this.value;
   this.value = '';                              // reset - a select, not a toggle
-  if(what === 'active'){ runReport(''); }
+  if(what === 'active'){ if(loggingOn) runReport(''); else note('report: LOGGING is off - no active logfile', false); }
   else if(what === 'choose'){ openChooseReport(); }
   else if(what === 'upload'){ openUploadReport(); }
 };
@@ -8041,6 +8041,8 @@ function poll(){
     document.getElementById('sLog').innerHTML = gnT + ' &nbsp; ' + (s.logging
       ? 'LOGGING-ON: <b>'+esc(s.logfile)+'</b>' : 'LOGGING-OFF');
     loggingOn = !!s.logging;
+    var optAct = document.querySelector('#selGenReport option[value="active"]');   // no active logfile while LOGGING is off
+    if(optAct){ optAct.disabled = !loggingOn; optAct.title = loggingOn ? '' : 'LOGGING is off - there is no active logfile'; }
     renderPause(s.paused);
     saveCsv        = !!s.save_csv;
     allCsv         = !!s.all_csv;
@@ -9697,6 +9699,10 @@ class EpingWebHandler(http.server.BaseHTTPRequestHandler):
                                       json.dumps({'ok': False, 'error': 'file not found'}))
                         return
                     target_paths.append(name)
+            if not names and not use_upload and not web_state.get('logging'):     # ACTIVE LOGFILE needs LOGGING on
+                self._respond(409, 'application/json; charset=utf-8',
+                              json.dumps({'ok': False, 'error': 'LOGGING is off - there is no active logfile'}))
+                return
             with web_lock:
                 already_running = _report_running
                 if not already_running:
