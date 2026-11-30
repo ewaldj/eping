@@ -7,7 +7,7 @@
 # I knew how it worked.
 # Now, only god knows it!
 # - - - - - - - - - - - - - - - - - - - - - - - -
-VERSION = '5.24'
+VERSION = '5.25'
 version = VERSION  # legacy alias (kept for existing references)
 
 # --- scaling limits ---
@@ -8078,7 +8078,10 @@ function poll(){
       ? 'LOGGING-ON: <b>'+esc(s.logfile)+'</b>' : 'LOGGING-OFF');
     loggingOn = !!s.logging;
     var optAct = document.querySelector('#selGenReport option[value="active"]');   // no active logfile while LOGGING is off
-    if(optAct){ optAct.disabled = !loggingOn; optAct.title = loggingOn ? '' : 'LOGGING is off - there is no active logfile'; }
+    if(optAct && optAct.disabled === loggingOn){       // touch the option only when it changes: a DOM write while the list is open makes Firefox drop the choice
+      optAct.disabled = !loggingOn;
+      optAct.title = loggingOn ? '' : 'LOGGING is off - there is no active logfile';
+    }
     renderPause(s.paused);
     saveCsv        = !!s.save_csv;
     allCsv         = !!s.all_csv;
