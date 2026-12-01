@@ -45,7 +45,7 @@ Details: [Windows_Version](https://github.com/ewaldj/eping/tree/main/Windows_Ver
 - `eping.exe` is a small launcher window (web port, Start / Stop / Restart, open web GUI, console log, Disable autostart / logging / file (`-dl`, `-df`), CLI options field, Check updates). If the web port is in use, the next free one is used (up to 32 tries) and the status line names it (orange note, port field updated); the web GUI address in the status line is a clickable link.
   The browser opens as soon as eping answers (default `http://127.0.0.1:8080`). The port is read from the
   hosts file (`opt: -port 9000`); a port already in use (also by an instance bound to 127.0.0.1) is reported and can be changed in the window.
-- Update: `eping.exe` checks `eversions` at start and every 6 hours; an Update button replaces `eping.py` /
+- Update: `eping.exe` checks `eversions` once at start (and on the Check updates button; no periodic check, and a final check right before updating); an Update button replaces `eping.py` /
   `epinga.py`, or the whole package if the `eping-windows` line in `eversions` is newer.
 - No `-wv`/`-wvc` on Windows; log file names use `-` instead of `:`.
 - Extra options: CLI options field or `eping-args.txt` in the working folder. Working folder: `<home>/eping` (`%USERPROFILE%\eping` on Windows) - hosts file, logs, reports, `eping-console.log`, `eping-args.txt` and `eping-launcher.cfg` live there, so the program folder needs no write access. Change it with the *Working dir* field (paste a path, Enter confirms) or the *Change...* button (folder dialog); applied with Start / Restart, or with `-wd DIR` in the CLI options field (wins over the button) (hosts file, logs, reports and console log then use DIR). An `eping-args.txt` / `eping-launcher.cfg` found next to the program (older versions) is read until the first save; copy an existing `eping-hosts.txt` to the working folder once. Details: `README-WINDOWS.txt` in the zip.
@@ -542,7 +542,7 @@ Hard-enforced at startup and live via ADV OPTIONS (`-web` only), same bounds.
 | `-dx` | `--discover_probes` | — | SMART SCAN extra probes (last octet) |
 | `-dp` | `--discover_rate` | 0 | SMART SCAN pps (1000 manual / 200 scheduled) |
 | `-dr` | `--discover_repeat` | 0 | with `-dn`: add a scheduled discovery every x minutes (min 5) |
-| `-dj` | `--discover_job` | — | scheduled discovery `"name;nets;size;probes;pps;minutes"` (repeatable) |
+| `-dj` | `--discover_job` | — | scheduled discovery `"name;nets;size;probes;pps;minutes[;noprobe]"` (repeatable; `noprobe` = DISABLE PROBES) |
 | `-dc` | `--discover_cleanup` | — | scheduled REMOVE OFFLINE HOSTS `"name;down minutes;every minutes"` (repeatable) |
 
 ## Logging
@@ -577,6 +577,10 @@ log file keeps everything already written.
 `ADD COMMENT`/`T`: appends a timestamped row while logging is on, `#COMMENT#` sentinel
 in `HOSTNAME`, text in `IP`. No-op with a notice if logging is off. epinga.py detects
 these rows automatically.
+
+`#INFO#` rows (sentinel in `HOSTNAME`, text in `IP`) record what eping.py did: the start settings, changed ADV OPTIONS, ADD / DEL / CLEAR, and every change by a scheduled task with the names of all hosts added or removed (max. 1000 per row). epinga.py lists them in its INFO section (long rows wrap).
+
+A host taken off the check list gets a `<state> -> REMOVED` row (columns `PREVIOUS_STATE` / `CURRENT_STATE`), and its next first row after the return is `REMOVED -> <state>`; see *Removed hosts* under epinga.py. Without logging nothing is written.
 
 `LOGGING`/`L`:
 - Logging on: confirmation first (CLI keypress / web modal). `Y` clears all entries,
@@ -662,7 +666,7 @@ logging is off or the logfile is empty/missing.
 
 Runs epinga.py against one or more logfiles in the background while eping.py keeps
 running - not just at exit. Web: GENERATE REPORT dropdown, four entries - `ACTIVE
-LOGFILE` analyses the active CSV log (needs logging on, non-empty logfile, else the tab
+LOGFILE` analyses the active CSV log (needs logging on - the entry is greyed out while LOGGING is off -, non-empty logfile, else the tab
 closes and a footer error is shown), `CHOOSE LOGFILE` picks one or more `.csv` files in
 the working dir - table (name/size/date), "select all" checkbox, nothing preselected;
 up to 25 files per report, checking a 26th is refused. If a log holds more than one source (`local` and jump hosts, log column `SOURCE`), the report contains all of them and a
@@ -808,7 +812,7 @@ With `-debug` a round longer than 10 s is also logged as a `SLOW ROUND` comment 
 - `-p` > 1 and `-i 0` reduce accuracy (false DOWN) — defaults avoid both.
 - Needs an fping with `-l` and per-target sequence numbers (fping 4.3 or newer; the Windows / macOS packages have it).
 
-# epinga.py 2.52
+# epinga.py 2.54
 
 Analyses an eping.py CSV log: terminal summary + self-contained HTML report (no
 server, no external assets) with per-host detail, state-change timelines, and
@@ -843,6 +847,10 @@ Output: `<base>_report.txt` and `<base>_report.html` (`--html FILE` overrides).
 | `--open` | open HTML report automatically |
 | `-q`, `--quiet` | suppress progress bar |
 | `--no-version-check` | skip online update check |
+
+## Removed hosts
+
+A host that was taken off the check list (DELETE, DEL LIST, CLEAR, REMOVE OFFLINE HOSTS, SET REFERENCE) and added again later is not rated as if it had been watched all the time: eping.py logs `<state> -> REMOVED` and `REMOVED -> <state>`, epinga.py takes the time in between out of UP / DOWN / total span (`Unmonitored` in the statistics and `not monitored:` in the terminal detail, a gap in the timeline like a pause). The two REMOVED transitions are listed under STATE CHANGES but are not counted as changes, so they never make a host *flapping*; a host that stays removed keeps its last real state in the buckets. Logs written before eping.py 5.24 have no such rows and are rated as before.
 
 ## Source filter
 

@@ -32,7 +32,7 @@ Below the buttons: checkboxes *Disable autostart* and *Disable logging* (`-dl`),
 
 ## Update
 
-`eping.exe` checks `eversions` on GitHub at start and every 6 hours. If a newer version
+`eping.exe` checks `eversions` on GitHub once at start (and on the *Check updates* button; no periodic check). Before it updates it asks again, so an old announcement cannot fail. If a newer version
 exists, an Update button appears: `eping.py` / `epinga.py` are replaced, or the whole
 package if `eping-windows` is newer.
 

@@ -65,7 +65,7 @@ Below the buttons: checkboxes *Disable autostart* and *Disable logging* (`-dl`),
 
 ## Update
 
-The launcher checks `eversions` on GitHub at start and every 6 hours. If `eping.py` / `epinga.py` are
+The launcher checks `eversions` on GitHub once at start (and on the Check updates button; no periodic check). Before it updates it asks again, so an old announcement cannot fail. If `eping.py` / `epinga.py` are
 newer, the Update button replaces them; if `eping-mac` is newer, the whole package is replaced.
 
 ## Notes

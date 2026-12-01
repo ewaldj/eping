@@ -7,7 +7,7 @@
 # I knew how it worked.
 # Now, only god knows it!
 # - - - - - - - - - - - - - - - - - - - - - - - -
-VERSION = '5.25'
+VERSION = '5.26'
 version = VERSION  # legacy alias (kept for existing references)
 
 # --- scaling limits ---
@@ -11045,7 +11045,7 @@ if __name__=='__main__':
     parser.add_argument('-dx', '--discover_probes', default='', dest='discover_probes', metavar='OFFSETS', help="SMART SCAN: extra probe addresses (last octet), comma separated, e.g. 10,240")
     parser.add_argument('-dp', '--discover_rate', default='0', dest='discover_rate', help="SMART SCAN: packets per second (default: 1000 manual, 200 scheduled)")
     parser.add_argument('-dr', '--discover_repeat', default='0', dest='discover_repeat', metavar='MIN', help="SMART SCAN: with -dn: add a scheduled discovery that repeats every MIN minutes (min 5); found hosts are added (default: 0 = off)")
-    parser.add_argument('-dj', '--discover_job', action='append', default=None, dest='discover_jobs', metavar='"NAME;NETS;SIZE;PROBES;RATE;MIN"', help="SMART SCAN: a scheduled discovery (repeatable, written by SAVE HOSTS FILE): name; networks (comma separated); network size; extra probes; pps; interval in minutes (min 5)")
+    parser.add_argument('-dj', '--discover_job', action='append', default=None, dest='discover_jobs', metavar='"NAME;NETS;SIZE;PROBES;RATE;MIN"', help="SMART SCAN: a scheduled discovery (repeatable, written by SAVE HOSTS FILE): name; networks (comma separated); network size; extra probes; pps; interval in minutes (min 5); optional 7th field 'noprobe' = DISABLE PROBES (scan every address, no phase 1)")
     parser.add_argument('-dc', '--discover_cleanup', action='append', default=None, dest='discover_cleanups', metavar='"NAME;DOWN_MIN;EVERY_MIN"', help="SMART SCAN (web gui): scheduled REMOVE OFFLINE HOSTS (repeatable, written by SAVE HOSTS FILE): name; remove hosts DOWN for at least this many minutes; run every x minutes (min 5)")
     parser.add_argument('-gn', '--get_names', action="store_true", dest='get_names', help="once at startup, reverse-DNS every raw IP host and rename it to its hostname if one is found (same as [G] / GET NAMES, but only once before the first ping round)")
     parser.add_argument('-dg', '--diag', action="store_true", dest='diag', help="show where the cycle time goes: fping wall time per address family plus dns/state/build/wait/draw")
