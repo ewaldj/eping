@@ -478,6 +478,9 @@ without IPv6 support, hosts that resolve to IPv6 addresses are shown as NO-DNS a
   least N / `-ra` s: 32 000 hosts at `-ra 1000` = about 34 s per round. Raise `-ra` for big lists (mind the
   router / NAT / jump host). `-i` floor is 1 ms; `-i 0` removes pacing.
 - PAUSE stops the processes, RESUME starts them again.
+- **Targets:** passed as command-line arguments; via stdin above 5000 hosts, with a jump host, and on Windows above 8000
+  characters of arguments (CreateProcess limit 32,767). Covers ADD / ADD LIST / ADD FILE / `-f` alike. A start failure shows the OS error
+  (`cannot start fping: ...`); "fping not found" only when the binary is missing.
 
 ## Options
 
