@@ -7,7 +7,7 @@
 # I knew how it worked.
 # Now, only god knows it!
 # - - - - - - - - - - - - - - - - - - - - - - - -
-VERSION = '5.26'
+VERSION = '5.27'
 version = VERSION  # legacy alias (kept for existing references)
 
 # --- scaling limits ---
@@ -18,6 +18,7 @@ CIDR_MAX_MASK      = 32
 THREADS_MANUAL_MAX = 32       # -p upper bound; more than 1 costs accuracy, see PROCS_PER_GROUP
 FD_TARGET          = 65536    # desired soft RLIMIT_NOFILE
 FPING_STDIN_THRESH = 5000     # feed targets via stdin above this count (avoids ARG_MAX)
+FPING_ARGV_MAX_CHARS = 8000   # Windows: feed targets via stdin above this many argv chars (CreateProcess limit 32767)
 
 # --- scan tuning ---
 # fping serialises sending: one packet every -i ms PER PROCESS. A scan round therefore
@@ -3649,6 +3650,8 @@ def _loop_start_engine(fam, chunk, iv, period):
     if use_check_source and '--check-source' in fping_capabilities():
         cmd.append('--check-source')
     use_stdin = len(chunk) > FPING_STDIN_THRESH or bool(ssh_target)
+    if not use_stdin and os.name == 'nt' and sum(len(h) + 1 for h in chunk) > FPING_ARGV_MAX_CHARS:
+        use_stdin = True
     if not use_stdin:
         cmd.extend(chunk)
     popen_env = None
@@ -3663,6 +3666,10 @@ def _loop_start_engine(fam, chunk, iv, period):
         with _loop_cv:
             _loop['fail'] = ('ssh command not found' if ssh_target else
                              "fping not found - install it via 'sudo apt install fping' or 'brew install fping'")
+        return False
+    except OSError as e:
+        with _loop_cv:
+            _loop['fail'] = 'cannot start fping: %s' % e
         return False
     if use_stdin:
         try:
