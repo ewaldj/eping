@@ -1,4 +1,4 @@
-# eping.py 5.27
+# eping.py 5.32
 
 Continuous ICMP reachability monitor built on `fping`. Scans a host list in a loop,
 reports each host UP/DOWN/NO-DNS, counts state changes. CLI (curses) or web GUI.
@@ -336,6 +336,15 @@ Single self-contained page, no external resources.
   all of it, `DELETE` removes the host immediately (no confirmation; not shown in `-wv`),
   `×`/ESC/click elsewhere closes it. The history lives in memory only; it is cleared by
   ZERO CHANGES and CLEAR ALL.
+- **Host details page**: `DETAILS` in the pinned popup opens `/host?name=...` in a new tab and uses the whole window: the popup data on the left,
+  on the right key figures (RTT avg/min/max/last, no answer %, DOWN rows, missing samples, state changes, longest DOWN), the RTT graph of every
+  logged round (min-max band, avg line, DOWN / NO-DNS and REMOVED marks, dashed state-change lines, UP/DOWN strip below) and the history as a table
+  (time, change, how long the old state lasted; a click shows that moment in the graph). Range 5 MIN / 15 MIN / 1 H / 6 H / 24 H / ALL; drag or mouse
+  wheel = zoom, shift + drag = move, ZOOM OUT, double-click = reset (not narrower than 10 s); LIVE adds new rows every few seconds. The data comes from
+  the **active CSV log** (`GET /api/hostlog`), so the graph needs LOGGING on and starts with the logging; the rest of the page works without. The log
+  is read from its end (limit 256 MB; more than 20,000 rows are merged into min/avg/max buckets by the server). One point per round, not per packet.
+  A single lost ping while the host stays UP writes no row - it shows as a *missing sample* (log gap of a few periods); a much longer gap (eping
+  stopped, logging off, host removed) is *no data* and is not counted as loss. *Longest DOWN* is shown only when the rows are not merged.
 
 ### Views and sort orders
 
@@ -410,6 +419,8 @@ Same bounds as the matching CLI flags (`-lms`/`-lmf` for the last two - see *Out
 | GET | `/` | — | the page |
 | GET | `/api/status` | — | JSON: rows, counters, scan/phase info |
 | GET | `/api/host?name=...` | — | JSON: all known data and history of one host (mouse-over popup) |
+| GET | `/host?name=...` | — | host details page (new tab): info and RTT graph |
+| GET | `/api/hostlog?name=...&range=S&pos=N&last=T&iv=S` | — | JSON: RTT/state series of one host from the active CSV log (`range` seconds, 0 = all; `pos`/`last`/`iv` from the previous answer return only new rows); `ok:false` + `error` when LOGGING is off |
 | GET | `/api/logfiles` | — | JSON list of `.csv`/`.txt`/`.html` files (FILE OPERATIONS > ADD HOSTS FILE FROM SERVER) |
 | GET | `/api/download/hosts_all` | — | full reference list, `.txt` |
 | GET | `/api/download/hosts_shown` | — | shown hosts, `.txt` |
@@ -565,8 +576,9 @@ NO-DNS). Log rotates to a new file once it reaches `-lms` MB; a single round's d
 always written in full to one file, rotation only starts the next round in a new file.
 `-lmf` prunes the oldest files once exceeded. A size-rotated file reuses the chain's
 original timestamp with an incrementing `-1`/`-2`/... suffix
-(`eping-log_<original-timestamp>-N.csv`); starting a new file manually (`RESET
-LOGGING`/`L`) always gets the current time instead and begins a fresh chain.
+(`eping-log_<original-timestamp>-N.csv`). A custom name (`-lf`) is the base of its chain, even if it ends in digits:
+`test-01.csv` becomes `test-01-01.csv`, `test-01-02.csv`, ... (an already existing name or `.zip` is skipped, never overwritten).
+Starting a new file manually (`RESET LOGGING`/`L`) always gets the current time instead and begins a fresh chain.
 
 By default a finished (rotated) file is zipped in the background to `eping-log_<ts>-N.csv.zip` (one csv inside, original
 timestamp kept; the csv is removed only after the zip is complete); `-lnz` keeps plain csv. A `*.zip` (rotated file, or a

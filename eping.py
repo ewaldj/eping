@@ -7,7 +7,7 @@
 # I knew how it worked.
 # Now, only god knows it!
 # - - - - - - - - - - - - - - - - - - - - - - - -
-VERSION = '5.27'
+VERSION = '5.32'
 version = VERSION  # legacy alias (kept for existing references)
 
 # --- scaling limits ---
@@ -3363,34 +3363,45 @@ def new_logfile_name(tz_offset=0):
 
 _rotate_std_re = re.compile(
     r'^eping-log_(\d{4}-\d{2}-\d{2}_\d{2}[:-]\d{2}[:-]\d{2})(?:-(\d+))?\.csv$')
-_rotate_seq_re = re.compile(r'^(.*)-(\d+)$')
+
+_rot_chain = {}   # custom log name -> (base stem, extension, rotation number): a base name may end in digits itself
+
+def _rot_free(path):
+    return not (os.path.exists(path) or os.path.exists(path + '.zip'))
 
 def rotated_logfile_name(current_name, tz_offset=0):
     """Next filename in a size-rotation chain (see rotate_log_if_needed()).
 
-    Reuses the chain's ORIGINAL timestamp - the first file's, taken from
-    current_name - with an incrementing '-N' suffix (N = which rotation this
-    is: 1, 2, 3, ...). This is deliberately different from new_logfile_name(),
-    which RESET LOGGING's 'start a fresh file' action keeps using with the
-    current time - only size-based rotation renames within its own chain.
-    Falls back to appending/incrementing a numeric suffix on a custom
-    (--logfile) filename that doesn't match the eping-log_<timestamp> pattern.
+    eping-log_<timestamp>[-N].csv: the chain's ORIGINAL timestamp with an incrementing '-N'
+    (1, 2, 3, ...). This is deliberately different from new_logfile_name(), which RESET
+    LOGGING's 'start a fresh file' action keeps using with the current time.
+    A custom (-lf) name is the base of its chain, whatever it ends in: 'test-01.csv' ->
+    'test-01-01.csv', 'test-01-02.csv', ... (the chain is remembered, so the base is not
+    mistaken for a rotation number). A name that is taken (file or its .zip) is skipped.
     """
     base = os.path.basename(current_name)
+    dirpart = os.path.dirname(current_name)
     m = _rotate_std_re.match(base)
     if m:
-        ts, seq = m.group(1), m.group(2)
-        next_seq = int(seq) + 1 if seq else 1
-        return 'eping-log_' + ts + '-' + str(next_seq) + '.csv'
+        ts, seq = m.group(1), int(m.group(2) or 0)
+        while True:
+            seq += 1
+            name = 'eping-log_' + ts + '-' + str(seq) + '.csv'
+            if _rot_free(name):
+                return name
     stem, ext = os.path.splitext(base)
-    m2 = _rotate_seq_re.match(stem)
-    if m2 and m2.group(2).isdigit():
-        stem, next_seq = m2.group(1), int(m2.group(2)) + 1
-    else:
-        next_seq = 1
-    dirpart = os.path.dirname(current_name)
-    new_base = stem + '-' + str(next_seq) + ext
-    return os.path.join(dirpart, new_base) if dirpart else new_base
+    chain = _rot_chain.get(current_name)
+    seq = 0
+    if chain:
+        stem, ext, seq = chain
+    while True:
+        seq += 1
+        new_base = '%s-%02d%s' % (stem, seq, ext)
+        new = os.path.join(dirpart, new_base) if dirpart else new_base
+        if _rot_free(new):
+            break
+    _rot_chain[new] = (stem, ext, seq)
+    return new
 
 def validate_custom_logfile_name(name):
     """Turn a user-supplied 'new logfile' name into a safe filename, or None
@@ -7922,7 +7933,7 @@ function tipHTML(d, pinned){
     s.push('<tr'+(o.sep?' class="isep"':'')+'><td>'+esc(o.k)+'</td><td'+(o.cls?' class="'+o.cls+'"':'')+'>'+esc(o.v)+'</td></tr>');
   }
   return '<div class="top"><div class="h">'+esc(d.host)+'</div>'
-    + (pinned ? '<div class="bar">'+(isReadOnly ? '' : '<span id="tipDel" class="dng" title="remove this host (no confirmation)">DELETE</span>')+'<span id="tipCopy" title="copy all">COPY</span><span id="tipClose" title="close (ESC)">&times;</span></div>' : '')
+    + (pinned ? '<div class="bar">'+'<span id="tipDet" title="details and RTT graph in a new tab (RTT graph needs LOGGING on)">DETAILS</span>'+(isReadOnly ? '' : '<span id="tipDel" class="dng" title="remove this host (no confirmation)">DELETE</span>')+'<span id="tipCopy" title="copy all">COPY</span><span id="tipClose" title="close (ESC)">&times;</span></div>' : '')
     + '</div><table>'+s.join('')+'</table>' + tipHistHTML(d, pinned);
 }
 function tipText(d){
@@ -8003,9 +8014,10 @@ document.addEventListener('mousedown', function(e){
   } else { tipHide(); }
 });
 document.addEventListener('click', function(e){
-  var c = e.target && e.target.closest ? e.target.closest('#tipCopy, #tipClose, #tipDel') : null;
+  var c = e.target && e.target.closest ? e.target.closest('#tipDet, #tipCopy, #tipClose, #tipDel') : null;
   if(!c) return;
   if(c.id === 'tipClose'){ tipHide(); return; }
+  if(c.id === 'tipDet'){ if(tipData) window.open('host?name=' + encodeURIComponent(tipData.host), '_blank', 'noopener'); return; }
   if(c.id === 'tipDel'){
     if(tipData && !isReadOnly){ var h = tipData.host; tipCache = {}; tipHide(); post('del', h); }
     return;
@@ -8192,6 +8204,488 @@ function poll(){
 setFont(parseInt(load('eping_fs') || '13', 10), false);
 poll();
 setInterval(poll, 1000);
+</script>
+</body>
+</html>
+"""
+
+
+# Host detail page (new browser tab): info, RTT graph from the active CSV log, statistics
+WEB_HOST_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>eping host</title>
+<style>
+  :root{--bg:#0b0f0b;--fg:#dbe7db;--dim:#97a897;--line:#1e2a1e;--up:#3ddc60;--down:#ff4b4b;--acc:#7fd1ff;
+        --panel:#101610;--ctrl-line:#42593f;--warn:#ffb347}
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;background:var(--bg);color:var(--fg);display:flex;flex-direction:column;height:100vh;overflow:hidden;
+       font:13px ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace}
+  header{flex:none;padding:8px 14px;border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:10px;
+         align-items:baseline;justify-content:space-between}
+  h1{margin:0;font-size:16px;word-break:break-all;display:inline}
+  .badge{display:inline-block;margin-left:10px;padding:0 8px;border:1px solid currentColor;border-radius:3px;font-size:12px}
+  .up{color:var(--up)} .down{color:var(--down)} .dim{color:var(--dim)} .warn{color:var(--warn)}
+  .wrap{flex:1;min-height:0;display:grid;grid-template-columns:minmax(230px,320px) minmax(0,1fr);gap:16px;padding:12px 14px}
+  .left{min-height:0;overflow:auto}
+  .right{min-height:0;display:flex;flex-direction:column}
+  table{border-collapse:collapse}
+  #info td{padding:1px 0;vertical-align:top}
+  #info td:first-child{color:var(--dim);padding-right:12px;white-space:nowrap}
+  #info td:last-child{word-break:break-word}
+  #info tr.isep td{border-top:1px solid var(--line);padding-top:4px}
+  .ctl{flex:none;display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:6px}
+  button{background:var(--panel);color:var(--fg);border:1px solid var(--ctrl-line);padding:3px 9px;cursor:pointer;
+         font:inherit;border-radius:3px}
+  button:hover{border-color:var(--acc);color:var(--acc)}
+  button.on{border-color:var(--up);color:var(--up)}
+  #win{flex:none;color:var(--dim);margin-bottom:6px}
+  .cards{flex:none;display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+  .card{border:1px solid var(--line);background:var(--panel);padding:3px 10px;min-width:98px}
+  .card .k{color:var(--dim);font-size:11px}
+  .card .v{font-size:15px;white-space:nowrap}
+  #msg:not(:empty){flex:none;padding:6px 0;color:var(--warn)}
+  .chartbox{position:relative;flex:3 1 220px;min-height:200px}
+  canvas{position:absolute;left:0;top:0;width:100%;height:100%;display:block;cursor:crosshair}
+  #tt{position:absolute;display:none;pointer-events:none;background:var(--panel);border:1px solid var(--ctrl-line);
+      padding:4px 8px;white-space:pre;z-index:5}
+  .lg{flex:none;margin-top:4px}
+  .lg span{display:inline-block;width:11px;height:9px;margin:0 4px 0 12px;vertical-align:middle}
+  .histbox{flex:2 1 110px;min-height:90px;overflow:auto;margin-top:8px;border-top:1px solid var(--line)}
+  table.h{width:100%}
+  table.h th{position:sticky;top:0;background:var(--bg);text-align:left;color:var(--dim);font-weight:400;padding:3px 14px 3px 0;border-bottom:1px solid var(--line)}
+  table.h td{padding:1px 14px 1px 0;white-space:nowrap}
+  table.h tr.c{cursor:pointer}
+  table.h tr.c:hover td{background:#142014}
+  table.h tr.now td{color:var(--dim)}
+  table.h td.cm{color:var(--acc);white-space:normal}
+  @media(max-width:820px){
+    body{height:auto;overflow:auto}
+    .wrap{display:block}
+    .left{overflow:visible;margin-bottom:12px}
+    .right{display:block}
+    .chartbox{height:300px}
+    .histbox{max-height:320px}
+  }
+</style>
+</head>
+<body>
+<header>
+  <div><h1 id="hn"></h1><span id="st" class="badge"></span></div>
+  <div class="dim" id="upd"></div>
+</header>
+<div class="wrap">
+  <div class="left"><table id="info"></table></div>
+  <div class="right">
+    <div class="ctl">
+      <span class="dim">RANGE</span><span id="rb"></span>
+      <button id="zo" title="show twice the time">ZOOM OUT</button>
+      <button id="rz" title="back to the full range">RESET ZOOM</button>
+      <label class="dim"><input type="checkbox" id="au" checked> LIVE</label>
+      <span class="dim">drag / wheel = zoom, shift + drag = move, double-click = reset</span>
+    </div>
+    <div id="win"></div>
+    <div class="cards" id="cards"></div>
+    <div id="msg"></div>
+    <div class="chartbox"><canvas id="cv"></canvas><div id="tt"></div></div>
+    <div class="dim lg"><span style="background:rgba(127,209,255,.45)"></span>min - max
+      <span style="background:#7fd1ff"></span>avg
+      <span style="background:rgba(255,75,75,.5)"></span>DOWN / NO-DNS
+      <span style="background:rgba(255,179,71,.5)"></span>missing samples
+      <span style="background:rgba(150,150,150,.5)"></span>no data / removed
+      <span style="background:none;border-left:1px dashed #97a897;width:0;height:11px"></span>state change</div>
+    <div class="histbox" id="histbox"></div>
+  </div>
+</div>
+<script>
+(function(){
+var NAME = new URLSearchParams(location.search).get('name') || '';
+var RANGES = [['5 MIN',300],['15 MIN',900],['1 H',3600],['6 H',21600],['24 H',86400],['ALL',0]];
+var range = 3600;
+try{ var r0 = parseInt(localStorage.getItem('eping_host_range'), 10); if(!isNaN(r0)) range = r0; }catch(e){}
+var pts = [], gaps = [], pos = -1, lastT = 0, iv = 0, capped = false, err = '', busy = false;
+var zoom = null, drag = null, hoverX = -1, auto = true, info = null, geo = null, logTimer = 0, pendingZoom = null;
+var changes = [];   // state changes of the host: [{t, up}] from the history
+var PRIO = [0, 3, 2, 1];   // severity per state code: UP, DOWN, NO-DNS, REMOVED
+var STC = ['#3ddc60', '#ff4b4b', '#ffb347', '#6b6b6b'];
+function $(id){ return document.getElementById(id); }
+function esc(s){ return String(s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+function p2(n){ return n < 10 ? '0' + n : '' + n; }
+function fmtT(t, secs, date){
+  var d = new Date(t * 1000);
+  var s = p2(d.getUTCHours()) + ':' + p2(d.getUTCMinutes()) + (secs ? ':' + p2(d.getUTCSeconds()) : '');
+  return date ? d.getUTCFullYear() + '-' + p2(d.getUTCMonth() + 1) + '-' + p2(d.getUTCDate()) + ' ' + s : s;
+}
+function ptime(s){
+  var m = /^(\d+)-(\d+)-(\d+) (\d+):(\d+):(\d+)/.exec(s);
+  return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) / 1000 : 0;
+}
+function fmtDur(s){
+  s = Math.floor(s);
+  var d = Math.floor(s/86400), h = Math.floor(s%86400/3600), m = Math.floor(s%3600/60), x = s%60;
+  return (d ? d+'d ' : '') + ((d||h) ? h+'h ' : '') + ((d||h||m) ? m+'m ' : '') + x + 's';
+}
+function f2(x){ return x === null || x === undefined ? '-' : x.toFixed(2); }
+
+/* ---------- info panel + history (/api/host) ---------- */
+function renderInfo(d){
+  info = d;
+  var up = d.state.indexOf('UP') !== -1, r = [];
+  function add(k, v, cls, sep){ if(v === '' || v === null || v === undefined) return; r.push([k, String(v), cls || '', !!sep]); }
+  add('state', d.state, up ? 'up' : 'down');
+  if(d.orig_host && d.orig_host !== d.csv_hostname) add('hostname', d.orig_host);
+  if(d.changes > 0) add('previous', d.prev);
+  if(d.dns_fb) add('dns', 'no DNS record - pinged by the CSV address', 'down');
+  if(d.ip && d.ip !== d.host) add('address', d.ip);
+  if(d.ip_hist && d.ip_hist.length > 1){
+    add('ip changes', d.ip_hist.length - 1 + 'x - ' + d.ip_hist.length + ' addresses seen', 'down');
+    for(var j = 0; j < d.ip_hist.length; j++) add(j ? '' : 'ip history', d.ip_hist[j][1] + '  (since ' + d.ip_hist[j][0] + ')');
+  }
+  add('rtt (ms)', d.rtt && d.rtt.indexOf('-') !== 0 ? d.rtt : '');
+  if(!up && d.last_up_rtt) add('last up rtt (ms)', d.last_up_rtt + (d.last_up_ts ? '  (' + d.last_up_ts + ')' : ''));
+  add('last check', d.last_check);
+  add('changes', d.changes > 0 ? String(d.changes) : '');
+  add('last change', d.change_ts ? d.change_ts + (d.since_s !== null ? '  (' + fmtDur(d.since_s) + ' ago)' : '') : '');
+  var inv = [['hostname', d.csv_hostname], ['ip (csv)', d.csv_ip], ['serial', d.serial], ['model', d.model],
+             ['location', d.location], ['sysLocation', d.sysloc], ['type', d.type], ['comment', d.comment]];
+  var first = true;
+  for(var i = 0; i < inv.length; i++)
+    if(inv[i][1] !== '' && inv[i][1] !== d.host){ add(inv[i][0], inv[i][1], '', first); first = false; }
+  var s = [];
+  for(var k = 0; k < r.length; k++)
+    s.push('<tr' + (r[k][3] ? ' class="isep"' : '') + '><td>' + esc(r[k][0]) + '</td><td' + (r[k][2] ? ' class="' + r[k][2] + '"' : '') + '>' + esc(r[k][1]) + '</td></tr>');
+  $('info').innerHTML = s.join('');
+  var st = $('st'); st.textContent = d.state; st.className = 'badge ' + (up ? 'up' : 'down');
+  renderHist(d, up);
+  $('upd').textContent = 'updated ' + new Date().toLocaleTimeString();
+}
+function renderHist(d, up){
+  var h = d.hist || [], ev = [], i;
+  for(i = 0; i < h.length; i++) if(h[i][1] !== '#') ev.push(i);
+  changes = [];
+  var dur = {};
+  for(i = 0; i < ev.length; i++){
+    var t = ptime(h[ev[i]][0]);
+    changes.push({t: t, up: h[ev[i]][2].indexOf('UP') !== -1});
+    dur[ev[i]] = i + 1 < ev.length ? t - ptime(h[ev[i + 1]][0]) : null;     // how long the old state lasted
+  }
+  var s = ['<table class="h"><thead><tr><th>TIME</th><th>CHANGE</th><th>OLD STATE LASTED</th></tr></thead><tbody>'];
+  if(d.change_ts && d.since_s !== null)
+    s.push('<tr class="now"><td>now</td><td><span class="' + (up ? 'up' : 'down') + '">' + esc(d.state) + '</span></td><td>for ' + fmtDur(d.since_s) + ' so far</td></tr>');
+  for(i = 0; i < h.length; i++){
+    if(h[i][1] === '#'){
+      s.push('<tr><td>' + esc(h[i][0]) + '</td><td class="cm" colspan="2"># ' + esc(h[i][2]) + '</td></tr>');
+    } else {
+      s.push('<tr class="c" data-t="' + ptime(h[i][0]) + '" title="show this moment in the graph"><td>' + esc(h[i][0]) + '</td><td>' + esc(h[i][1]) + ' &rarr; <span class="'
+        + (h[i][2].indexOf('UP') !== -1 ? 'up' : 'down') + '">' + esc(h[i][2]) + '</span></td><td>'
+        + (dur[i] === null || dur[i] === undefined ? '<span class="dim">-</span>' : esc(fmtDur(dur[i]))) + '</td></tr>');
+    }
+  }
+  s.push('</tbody></table>');
+  var box = $('histbox'), top = box.scrollTop;
+  box.innerHTML = h.length || d.change_ts ? s.join('') : '<div class="dim" style="padding-top:6px">no state changes yet</div>';
+  box.scrollTop = top;
+  if(geo) draw();
+}
+function loadInfo(){
+  fetch('api/host?name=' + encodeURIComponent(NAME))
+    .then(function(r){ if(!r.ok) throw 0; return r.json(); })
+    .then(renderInfo)
+    .catch(function(){ var st = $('st'); st.textContent = 'not monitored'; st.className = 'badge down'; });
+}
+
+/* ---------- RTT series (/api/hostlog) ---------- */
+function fetchLog(){
+  if(busy) return;
+  busy = true;
+  var q = 'api/hostlog?name=' + encodeURIComponent(NAME) + '&range=' + range;
+  if(pos >= 0) q += '&pos=' + pos + '&last=' + lastT + '&iv=' + iv;
+  fetch(q).then(function(r){ return r.json(); }).then(function(d){
+    busy = false;
+    if(!d.ok){
+      if(d.error === 'busy') return;
+      err = d.error || 'error'; pts = []; gaps = []; pos = -1; lastT = 0; $('msg').textContent = err; draw(); stats(); return;
+    }
+    err = ''; $('msg').textContent = '';
+    if(d.reset || pos < 0){ pts = d.pts; gaps = d.gaps; }
+    else { pts = pts.concat(d.pts); gaps = gaps.concat(d.gaps); }
+    pos = d.pos; iv = d.iv || iv; capped = d.capped; lastT = d.last || lastT;
+    if(range > 0 && lastT){
+      var cut = lastT - range, n = 0;
+      while(n < pts.length && pts[n][0] < cut) n++;
+      if(n) pts.splice(0, n);
+      n = 0; while(n < gaps.length && gaps[n][1] < cut) n++;
+      if(n) gaps.splice(0, n);
+    }
+    if(pendingZoom){ var z = pendingZoom; pendingZoom = null; setZoom(z[0], z[1]); }
+    draw(); stats();
+  }).catch(function(){ busy = false; });
+}
+function schedule(){
+  clearTimeout(logTimer);
+  logTimer = setTimeout(function(){ if(auto && !document.hidden && !zoom) fetchLog(); schedule(); }, Math.max(2000, iv * 1000 + 500));
+}
+
+/* ---------- zoom ---------- */
+function full(){ return pts.length ? [pts[0][0], Math.max(lastT, pts[pts.length - 1][0])] : null; }
+function ivEff(){      // usual row spacing: from the server, or - while it does not know yet (few rows) - from the points
+  if(iv) return iv;
+  if(pts.length < 3) return 0;
+  var d = [], n = Math.min(pts.length, 200), i;
+  for(i = 1; i < n; i++) if(pts[i][0] > pts[i - 1][0]) d.push(pts[i][0] - pts[i - 1][0]);
+  d.sort(function(a, b){ return a - b; });
+  return d.length ? d[d.length >> 1] : 0;
+}
+function setZoom(a, b){
+  var f = full();
+  if(b - a < 10){ var c = (a + b) / 2; a = c - 5; b = c + 5; }     // not narrower than 10 s
+  if(!f || (a <= f[0] && b >= f[1])){ zoom = null; return; }
+  zoom = [a, b];
+}
+function view(){
+  if(zoom) return zoom;
+  var f = full(); if(!f) return null;
+  return [f[0], f[1] > f[0] ? f[1] : f[0] + 1];
+}
+function gotoTime(t){
+  var z = [t - 30, t + 30];
+  if(range !== 0 && (!pts.length || z[0] < pts[0][0])){        // older than the loaded range: load everything first
+    range = 0; pendingZoom = z; pos = -1; pts = []; gaps = []; buildRanges(); fetchLog(); return;
+  }
+  setZoom(z[0], z[1]); draw(); stats();
+}
+
+/* ---------- chart ---------- */
+function niceStep(m, n){
+  var raw = m / n, p = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10)), b = raw / p;
+  return (b <= 1 ? 1 : b <= 2 ? 2 : b <= 5 ? 5 : 10) * p;
+}
+var TSTEPS = [1,2,5,10,15,30,60,120,300,600,900,1800,3600,7200,10800,21600,43200,86400,172800,604800];
+function draw(){
+  var cv = $('cv'), W = cv.clientWidth, H = cv.clientHeight, dpr = window.devicePixelRatio || 1;
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+  g.font = '11px ui-monospace,Menlo,Consolas,monospace';
+  var v = view(); geo = null;
+  if(!v){ g.fillStyle = '#97a897'; g.fillText(err ? '' : 'loading ...', 56, 30); return; }
+  var IV = ivEff(), L = 52, R = 8, T = 8, ph = Math.max(60, H - T - 44), pw = Math.max(50, W - L - R), t0 = v[0], t1 = v[1], span = t1 - t0;
+  var cols = {}, ymax = 0, i, p, k, c, nrAll = 0, badAll = 0;
+  for(i = 0; i < pts.length; i++){
+    p = pts[i]; if(p[0] < t0 || p[0] > t1) continue;
+    k = Math.min(pw - 1, Math.max(0, Math.floor((p[0] - t0) / span * pw)));
+    c = cols[k]; if(!c) c = cols[k] = {mn: null, mx: null, sum: 0, nr: 0, pr: -1, st: 0, bad: 0, t: p[0], n: 0};
+    if(p[1] !== null){
+      c.mn = c.mn === null ? p[1] : Math.min(c.mn, p[1]); c.mx = c.mx === null ? p[3] : Math.max(c.mx, p[3]);
+      c.sum += p[2] * p[7]; c.nr += p[7]; if(p[3] > ymax) ymax = p[3];
+    }
+    c.bad += p[6]; c.n += p[5]; nrAll += p[7]; badAll += p[6];
+    if(PRIO[p[4]] > c.pr){ c.pr = PRIO[p[4]]; c.st = p[4]; }
+  }
+  if(ymax <= 0) ymax = 1;
+  var ys = niceStep(ymax * 1.08, 5), ytop = Math.ceil(ymax * 1.08 / ys) * ys;
+  function Y(x){ return T + ph - x / ytop * ph; }
+  function X(t){ return L + (t - t0) / span * pw; }
+  g.strokeStyle = '#1e2a1e'; g.fillStyle = '#97a897'; g.lineWidth = 1; g.textAlign = 'right';
+  for(var yv = 0; yv <= ytop + ys / 2; yv += ys){
+    var yy = Math.round(Y(yv)) + .5; g.beginPath(); g.moveTo(L, yy); g.lineTo(L + pw, yy); g.stroke();
+    g.fillText(String(Math.round(yv * 100) / 100), L - 5, yy + 4);
+  }
+  g.textAlign = 'left'; g.fillText('RTT (ms)', L + 5, T + 11); g.textAlign = 'center';
+  var ts = TSTEPS[TSTEPS.length - 1];
+  for(i = 0; i < TSTEPS.length; i++) if(span / TSTEPS[i] <= pw / 90){ ts = TSTEPS[i]; break; }
+  var fullDate = span > 86400 * 1.2;
+  for(var tk = Math.ceil(t0 / ts) * ts; tk <= t1; tk += ts){
+    var xx = Math.round(X(tk)) + .5; g.strokeStyle = '#1e2a1e';
+    g.beginPath(); g.moveTo(xx, T); g.lineTo(xx, T + ph); g.stroke();
+    var lab = fullDate ? fmtT(tk, false, true).slice(5) : fmtT(tk, ts < 60);
+    g.fillStyle = '#97a897'; g.fillText(lab, Math.min(W - 30, Math.max(L + 20, xx)), T + ph + 13);
+  }
+  var stripY = T + ph + 20, cw = Math.min(40, Math.max(1.5, IV / span * pw));   // sparse data: wider marks
+  g.fillStyle = '#101610'; g.fillRect(L, stripY, pw, 10);
+  for(i = 0; i < gaps.length; i++){
+    var ga = gaps[i]; if(ga[1] < t0 || ga[0] > t1) continue;
+    var x1 = X(Math.max(ga[0], t0)), x2 = X(Math.min(ga[1], t1));
+    g.fillStyle = ga[2] > 0 ? 'rgba(255,179,71,.28)' : 'rgba(150,150,150,.14)';
+    g.fillRect(x1, T, Math.max(2, x2 - x1), ph);
+    g.fillStyle = ga[2] > 0 ? STC[2] : 'rgba(150,150,150,.6)';
+    g.fillRect(x1, stripY, Math.max(2, x2 - x1), 10);
+  }
+  var keys = Object.keys(cols).map(Number).sort(function(a, b){ return a - b; });
+  var gthr = Math.max(1.5 * IV, IV + 1.5);     // same limit as the server: a longer spacing is a gap
+  function wd(i){     // a mark reaches the next one (no stripes from the 1 s time resolution) unless there is a real gap
+    var nx = i + 1 < keys.length ? cols[keys[i + 1]] : null;
+    return nx && nx.t - cols[keys[i]].t <= gthr ? Math.max(1.5, keys[i + 1] - keys[i]) : cw;
+  }
+  for(i = 0; i < keys.length; i++){
+    c = cols[keys[i]];
+    if(c.bad > 0 || c.st !== 0){
+      g.fillStyle = c.st === 3 ? 'rgba(150,150,150,.3)' : 'rgba(255,75,75,.30)';
+      g.fillRect(L + keys[i], T, wd(i), ph);
+    }
+    g.fillStyle = STC[c.st]; g.fillRect(L + keys[i], stripY, wd(i), 10);
+  }
+  g.fillStyle = 'rgba(127,209,255,.35)';
+  for(i = 0; i < keys.length; i++){
+    c = cols[keys[i]]; if(c.mn === null) continue;
+    var ya = Y(c.mx), yb = Y(c.mn); g.fillRect(L + keys[i], ya, wd(i), Math.max(1, yb - ya));
+  }
+  var brk = IV ? Math.max(6 * IV, 3 * span / pw) : Infinity, prev = null, few = keys.length < pw / 3;
+  g.strokeStyle = '#7fd1ff'; g.fillStyle = '#7fd1ff'; g.lineWidth = 1.2; g.beginPath();
+  for(i = 0; i < keys.length; i++){
+    c = cols[keys[i]]; if(c.nr === 0){ if(c.bad > 0) prev = null; continue; }     // DOWN / NO-DNS: no line through it
+    var cx = L + keys[i] + .5, cy = Y(c.sum / c.nr);
+    if(prev === null || c.t - prev > brk) g.moveTo(cx, cy); else g.lineTo(cx, cy);
+    prev = c.t;
+  }
+  g.stroke();
+  if(few) for(i = 0; i < keys.length; i++){
+    c = cols[keys[i]]; if(c.nr === 0) continue;
+    g.beginPath(); g.arc(L + keys[i] + .5, Y(c.sum / c.nr), 1.8, 0, 6.2832); g.fill();
+  }
+  // state changes (too many in view = the strip tells enough)
+  var inv = changes.filter(function(e){ return e.t >= t0 && e.t <= t1; });
+  if(inv.length && inv.length * 6 <= pw){
+    g.lineWidth = 1; g.setLineDash([3, 3]);
+    for(i = 0; i < inv.length; i++){
+      g.strokeStyle = inv[i].up ? 'rgba(61,220,96,.7)' : 'rgba(255,75,75,.8)';
+      var sx0 = Math.round(X(inv[i].t)) + .5; g.beginPath(); g.moveTo(sx0, T); g.lineTo(sx0, T + ph + 30); g.stroke();
+    }
+    g.setLineDash([]);
+  }
+  // nothing to draw in this window
+  g.textAlign = 'center'; g.fillStyle = '#97a897'; g.font = '13px ui-monospace,Menlo,Consolas,monospace';
+  if(!keys.length) g.fillText('no log rows in this window', L + pw / 2, T + ph / 2);
+  else if(nrAll === 0) g.fillText('no answer in this window - ' + badAll + ' row' + (badAll === 1 ? '' : 's') + ' DOWN / NO-DNS', L + pw / 2, T + ph / 2);
+  g.font = '11px ui-monospace,Menlo,Consolas,monospace';
+  if(drag && drag.x1 !== undefined && !drag.pan){
+    g.fillStyle = 'rgba(127,209,255,.15)'; var sx = Math.min(drag.x0, drag.x1), sw = Math.abs(drag.x1 - drag.x0);
+    g.fillRect(sx, T, sw, ph);
+  } else if(hoverX >= L && hoverX <= L + pw){
+    g.strokeStyle = 'rgba(219,231,219,.45)'; g.lineWidth = 1; g.beginPath();
+    g.moveTo(Math.round(hoverX) + .5, T); g.lineTo(Math.round(hoverX) + .5, T + ph); g.stroke();
+  }
+  geo = {L: L, pw: pw, T: T, ph: ph, t0: t0, span: span, cols: cols, keys: keys};
+}
+function tipFor(x){
+  var tt = $('tt');
+  if(!geo || x < geo.L || x > geo.L + geo.pw || drag){ tt.style.display = 'none'; return; }
+  var k = Math.floor(x - geo.L), best = -1, bd = 1e9;
+  for(var i = 0; i < geo.keys.length; i++){ var d = Math.abs(geo.keys[i] - k); if(d < bd){ bd = d; best = geo.keys[i]; } }
+  if(best < 0 || bd > 8){ tt.style.display = 'none'; return; }
+  var c = geo.cols[best], s = fmtT(c.t, true, true);
+  if(c.nr > 0) s += c.nr > 1 ? '\nrtt avg ' + f2(c.sum / c.nr) + '  min ' + f2(c.mn) + '  max ' + f2(c.mx) + ' ms' : '\nrtt ' + f2(c.sum / c.nr) + ' ms';
+  var names = ['UP', 'DOWN', 'NO-DNS', 'REMOVED'];
+  s += '\nstate ' + names[c.st] + (c.n > 1 ? '  (' + c.n + ' rows)' : '');
+  tt.textContent = s; tt.style.display = 'block';
+  var bw = $('cv').clientWidth, left = x + 14; if(left + tt.offsetWidth > bw) left = x - tt.offsetWidth - 14;
+  tt.style.left = Math.max(0, left) + 'px'; tt.style.top = '10px';
+}
+
+/* ---------- key figures of the shown window ---------- */
+function stats(){
+  var v = view(), el = $('cards'), w = $('win');
+  if(!v){ el.innerHTML = ''; w.textContent = ''; return; }
+  var n = 0, bad = 0, nr = 0, sum = 0, mn = null, mx = null, i, p, raw = true, inw = [];
+  for(i = 0; i < pts.length; i++){
+    p = pts[i]; if(p[0] < v[0] || p[0] > v[1]) continue;
+    n += p[5]; bad += p[6]; nr += p[7]; inw.push(p); if(p[5] !== 1) raw = false;
+    if(p[1] !== null){ sum += p[2] * p[7]; mn = mn === null ? p[1] : Math.min(mn, p[1]); mx = mx === null ? p[3] : Math.max(mx, p[3]); }
+  }
+  var miss = 0, brk = 0;
+  for(i = 0; i < gaps.length; i++){
+    if(gaps[i][0] < v[0] || gaps[i][1] > v[1]) continue;
+    if(gaps[i][2] > 0) miss += gaps[i][2]; else brk++;
+  }
+  var chg = changes.filter(function(e){ return e.t >= v[0] && e.t <= v[1]; }).length;
+  var longest = '-';
+  if(raw && inw.length){                      // longest run of DOWN rows (exact only for unmerged rows)
+    var best = 0, st0 = null;
+    for(i = 0; i < inw.length; i++){
+      if(inw[i][4] === 1){ if(st0 === null) st0 = inw[i][0]; best = Math.max(best, inw[i][0] - st0 + (ivEff() || 1)); }
+      else st0 = null;
+    }
+    longest = best ? fmtDur(best) : 'none';
+  }
+  var loss = n + miss > 0 ? (bad + miss) / (n + miss) * 100 : 0;
+  w.textContent = fmtT(v[0], true, true) + '  -  ' + fmtT(v[1], true, true) + (zoom ? '  (zoomed)' : '') + (ivEff() ? '   one row about every ' + ivEff() + ' s' : '')
+    + (brk ? '   ' + brk + 'x no data (eping stopped / logging off / host removed)' : '') + (capped ? '   - log read limit reached, older rows not loaded' : '');
+  var c = [['RTT AVG', nr ? f2(sum / nr) + ' ms' : '-', ''], ['RTT MIN', f2(mn) + (mn === null ? '' : ' ms'), ''], ['RTT MAX', f2(mx) + (mx === null ? '' : ' ms'), ''],
+           ['LAST RTT', info && info.rtt && info.rtt.indexOf('-') !== 0 ? info.rtt + ' ms' : '-', ''],
+           ['NO ANSWER', loss.toFixed(1) + ' %', loss > 0 ? 'down' : 'up'], ['DOWN / NO-DNS ROWS', String(bad), bad ? 'down' : ''],
+           ['MISSING SAMPLES', String(miss), miss ? 'warn' : ''], ['STATE CHANGES', String(chg), ''],
+           ['LONGEST DOWN', longest, longest !== '-' && longest !== 'none' ? 'down' : ''], ['ROWS', n + ' (' + nr + ' answered)', '']];
+  var s = [];
+  for(i = 0; i < c.length; i++) s.push('<div class="card"><div class="k">' + c[i][0] + '</div><div class="v ' + c[i][2] + '">' + esc(c[i][1]) + '</div></div>');
+  el.innerHTML = s.join('');
+}
+
+/* ---------- wiring ---------- */
+function buildRanges(){
+  var h = '';
+  for(var i = 0; i < RANGES.length; i++) h += '<button data-r="' + RANGES[i][1] + '"' + (RANGES[i][1] === range ? ' class="on"' : '') + '>' + RANGES[i][0] + '</button> ';
+  $('rb').innerHTML = h;
+}
+$('rb').addEventListener('click', function(e){
+  var b = e.target.closest ? e.target.closest('button') : null; if(!b) return;
+  range = parseInt(b.getAttribute('data-r'), 10); zoom = null; pos = -1; pts = []; gaps = [];
+  try{ localStorage.setItem('eping_host_range', String(range)); }catch(x){}
+  buildRanges(); fetchLog();
+});
+$('rz').addEventListener('click', function(){ zoom = null; draw(); stats(); });
+$('zo').addEventListener('click', function(){
+  var v = view(); if(!v) return;
+  var c = (v[0] + v[1]) / 2, h = v[1] - v[0]; setZoom(c - h, c + h); draw(); stats();
+});
+$('au').addEventListener('change', function(){ auto = this.checked; });
+$('histbox').addEventListener('click', function(e){
+  var tr = e.target.closest ? e.target.closest('tr.c') : null;
+  if(tr) gotoTime(parseInt(tr.getAttribute('data-t'), 10));
+});
+var cvEl = $('cv');
+function px(e){ var r = cvEl.getBoundingClientRect(); return e.clientX - r.left; }
+cvEl.addEventListener('mousedown', function(e){
+  if(!geo || e.button !== 0) return;
+  if(e.shiftKey && zoom){ drag = {pan: true, x0: px(e), z0: zoom.slice()}; e.preventDefault(); }
+  else drag = {x0: px(e)};
+});
+cvEl.addEventListener('mousemove', function(e){
+  var x = px(e); hoverX = x;
+  if(drag && drag.pan && geo){
+    var f = full(), dt = (drag.x0 - x) / geo.pw * (drag.z0[1] - drag.z0[0]), a = drag.z0[0] + dt, b = drag.z0[1] + dt;
+    if(f){ if(a < f[0]){ b += f[0] - a; a = f[0]; } if(b > f[1]){ a -= b - f[1]; b = f[1]; } }
+    zoom = [a, b]; draw(); stats(); return;
+  }
+  if(drag){ drag.x1 = x; }
+  draw(); tipFor(x);
+});
+window.addEventListener('mouseup', function(){
+  if(!drag) return;
+  var d = drag; drag = null;
+  if(!d.pan && geo && d.x1 !== undefined && Math.abs(d.x1 - d.x0) > 6){
+    var a = Math.min(d.x0, d.x1), b = Math.max(d.x0, d.x1);
+    setZoom(geo.t0 + Math.max(0, a - geo.L) / geo.pw * geo.span, geo.t0 + Math.min(geo.pw, b - geo.L) / geo.pw * geo.span);
+  }
+  draw(); stats();
+});
+cvEl.addEventListener('wheel', function(e){
+  if(!geo) return;
+  e.preventDefault();
+  var f = Math.min(1, Math.max(0, (px(e) - geo.L) / geo.pw)), tc = geo.t0 + f * geo.span, ns = geo.span * (e.deltaY < 0 ? 0.8 : 1.25);
+  setZoom(tc - f * ns, tc + (1 - f) * ns); draw(); stats();
+}, {passive: false});
+cvEl.addEventListener('mouseleave', function(){ hoverX = -1; $('tt').style.display = 'none'; if(!drag) draw(); });
+cvEl.addEventListener('dblclick', function(){ zoom = null; draw(); stats(); });
+var rzT; window.addEventListener('resize', function(){ clearTimeout(rzT); rzT = setTimeout(draw, 80); });
+document.addEventListener('visibilitychange', function(){ if(!document.hidden){ loadInfo(); if(auto && !zoom) fetchLog(); } });
+
+$('hn').textContent = NAME || '(no host)';
+document.title = (NAME || 'host') + ' - eping';
+buildRanges(); loadInfo(); fetchLog(); schedule();
+setInterval(function(){ if(!document.hidden) loadInfo(); }, 5000);
+})();
 </script>
 </body>
 </html>
@@ -9168,6 +9662,35 @@ class EpingWebHandler(http.server.BaseHTTPRequestHandler):
         path = self.path.split('?')[0]
         if path in ('/', '/index.html'):
             self._respond(200, 'text/html; charset=utf-8', WEB_INDEX_HTML)
+        elif path in ('/host', 'host'):
+            self._respond(200, 'text/html; charset=utf-8', WEB_HOST_HTML)
+        elif path in ('/api/hostlog', 'api/hostlog'):
+            q = urllib.parse.parse_qs(self.path.partition('?')[2])
+            def _qi(key, default=0):
+                try:
+                    return max(-1, int(q.get(key, [default])[0]))
+                except (TypeError, ValueError):
+                    return default
+            name = q.get('name', [''])[0][:256]
+            with web_lock:
+                logpath = web_state.get('logfile') or ''
+                logging_on = bool(web_state.get('logging'))
+            if not name:
+                res = {'ok': False, 'error': 'no host given'}
+            elif not logging_on or not logpath:
+                res = {'ok': False, 'error': 'LOGGING is off - there is no RTT data (switch LOGGING on)'}
+            elif not os.path.exists(logpath):
+                res = {'ok': False, 'error': 'logfile not found yet'}
+            elif not _HOSTLOG_SEM.acquire(False):
+                res = {'ok': False, 'error': 'busy'}
+            else:
+                try:
+                    res = host_log_series(logpath, name, _qi('range', 3600), _qi('pos', -1), _qi('last', 0), _qi('iv', 0))
+                except Exception as e:
+                    res = {'ok': False, 'error': 'cannot read the logfile: ' + str(e)}
+                finally:
+                    _HOSTLOG_SEM.release()
+            self._respond(200, 'application/json; charset=utf-8', json.dumps(res))
         elif path in ('/api/host', 'api/host'):
             name = urllib.parse.parse_qs(self.path.partition('?')[2]).get('name', [''])[0][:256]
             try:
@@ -9827,6 +10350,165 @@ def web_rows(display_list):
         rows.append({'host': o[0], 'state': o[1].strip(), 'rtt': o[3],
                      'chts': chts, 'chno': o[5]})
     return rows
+
+
+# --- host detail page: RTT series of one host from the active CSV log (GET /api/hostlog) ---
+HOSTLOG_MAX_POINTS = 20000              # more rows than this are merged into min/avg/max buckets
+HOSTLOG_READ_CAP   = 256 * 1024 * 1024  # max bytes read backwards from the end of the log
+HOSTLOG_INC_CAP    = 64 * 1024 * 1024   # max bytes read for one incremental update
+HOSTLOG_BLOCK      = 4 * 1024 * 1024
+_HOSTLOG_CODE = {'UP': 0, 'DOWN': 1, 'NO-DNS': 2, 'REMOVED': 3}
+_HOSTLOG_PRIO = (0, 3, 2, 1)            # severity per state code, the worst one wins in a bucket
+_HOSTLOG_SEM  = threading.BoundedSemaphore(3)
+_EPOCH0 = datetime.datetime(1970, 1, 1)
+
+
+def _log_ts(b):
+    """'YYYY-MM-DD HH:MM:SS' (bytes) -> seconds since 1970 as if the time were UTC, None if not a timestamp."""
+    try:
+        return int((datetime.datetime(int(b[0:4]), int(b[5:7]), int(b[8:10]), int(b[11:13]),
+                                      int(b[14:16]), int(b[17:19])) - _EPOCH0).total_seconds())
+    except (ValueError, TypeError):
+        return None
+
+
+def _hostlog_rows(lines, needle):
+    """Rows of one host from CSV lines (bytes): [(t, rtt or None, state code), ...]."""
+    out = []
+    n = len(needle)
+    for ln in lines:
+        if ln[19:19 + n] != needle:
+            continue
+        p = ln.split(b',', 5)
+        if len(p) < 5:
+            continue
+        t = _log_ts(p[0])
+        code = _HOSTLOG_CODE.get(p[3].decode('ascii', 'replace').strip())
+        if t is None or code is None:
+            continue
+        rtt = None
+        if code == 0:
+            try:
+                rtt = float(p[4])
+            except ValueError:
+                pass
+        out.append((t, rtt, code))
+    return out
+
+
+def _hostlog_end(f, size):
+    """Offset just after the last complete line (a row being written right now is left out)."""
+    if size <= 0:
+        return 0
+    back = min(size, 65536)
+    f.seek(size - back)
+    i = f.read(back).rfind(b'\n')
+    return size - back + i + 1 if i >= 0 else 0
+
+
+def _hostlog_tail(f, end, needle, range_s):
+    """Rows of the newest range_s seconds (0 = as much as the read cap allows), read backwards.
+    Returns (rows, capped)."""
+    blocks, carry, at, read = [], b'', end, 0
+    t_end = cutoff = None
+    capped = False
+    while at > 0:
+        step = min(HOSTLOG_BLOCK, at)
+        at -= step
+        f.seek(at)
+        parts = (f.read(step) + carry).split(b'\n')
+        read += step
+        if at > 0:
+            carry = parts[0]                # first piece may be cut in two
+            parts = parts[1:]
+        else:
+            carry = b''
+        if parts and parts[-1] == b'':
+            parts.pop()
+        if t_end is None:
+            for ln in reversed(parts):
+                t = _log_ts(ln[:19]) if len(ln) >= 19 else None
+                if t is not None:
+                    t_end = t
+                    break
+            if t_end is not None and range_s:
+                cutoff = t_end - range_s
+        blocks.append(_hostlog_rows(parts, needle))
+        done = False
+        if cutoff is not None:
+            for ln in parts:
+                t = _log_ts(ln[:19]) if len(ln) >= 19 else None
+                if t is not None:
+                    done = t < cutoff
+                    break
+        if done:
+            break
+        if read >= HOSTLOG_READ_CAP and at > 0:
+            capped = True
+            break
+    rows = [r for blk in reversed(blocks) for r in blk]
+    if cutoff is not None:
+        rows = [r for r in rows if r[0] >= cutoff]
+    return rows, capped
+
+
+def _hostlog_gaps(rows, prev_t, iv):
+    """(iv, gaps): iv = usual spacing of the rows (s); gaps = [[t0, t1, missing], ...] where the log has no
+    row for a while. missing > 0: lost samples (a few periods); 0: no data (much longer - eping stopped,
+    logging off, host removed). A single lost ping while the host stays UP writes no row."""
+    if not iv:
+        d = sorted(b[0] - a[0] for a, b in zip(rows[:2001], rows[1:2001]) if b[0] > a[0])
+        iv = d[len(d) // 2] if d else 0
+    gaps = []
+    if iv:
+        thr = max(1.5 * iv, iv + 1.5)
+        pt = prev_t
+        for r in rows:
+            if pt and r[0] - pt > thr:
+                g = r[0] - pt
+                gaps.append([pt, r[0], int(round(g / float(iv))) - 1 if g <= 8 * iv else 0])
+            pt = r[0]
+    return iv, gaps[-5000:]
+
+
+def _hostlog_point(group):
+    rt = [r[1] for r in group if r[1] is not None]
+    worst = max((r[2] for r in group), key=lambda c: _HOSTLOG_PRIO[c])
+    return [group[0][0], min(rt) if rt else None, round(sum(rt) / len(rt), 3) if rt else None,
+            max(rt) if rt else None, worst, len(group),
+            sum(1 for r in group if r[2] in (1, 2)), len(rt)]
+
+
+def host_log_series(path, name, range_s=3600, pos=-1, last=0, iv=0):
+    """RTT/state series of one host from the CSV log at path (one row per round).
+    pos < 0: the newest range_s seconds (0 = everything up to the read cap); pos >= 0: only the rows
+    written after byte offset pos (the value of the previous answer). Points are
+    [t, min, avg, max, state, rows, bad, answered]; more rows than HOSTLOG_MAX_POINTS are merged."""
+    try:
+        f = open(path, 'rb')
+    except OSError:
+        return {'ok': False, 'error': 'logfile not readable'}
+    needle = b',' + name.encode('utf-8') + b','
+    with f:
+        size = os.fstat(f.fileno()).st_size
+        end = _hostlog_end(f, size)
+        reset = False
+        rows = None
+        capped = False
+        if pos >= 0:
+            if pos > end or end - pos > HOSTLOG_INC_CAP:
+                reset = True                # log rotated / cleared, or too much to read at once
+            else:
+                f.seek(pos)
+                rows = _hostlog_rows(f.read(end - pos).split(b'\n'), needle)
+        if rows is None:
+            rows, capped = _hostlog_tail(f, end, needle, int(range_s))
+            last = 0
+    iv, gaps = _hostlog_gaps(rows, last if not reset else 0, iv)
+    k = -(-len(rows) // HOSTLOG_MAX_POINTS) if rows else 1
+    pts = [_hostlog_point(rows[i:i + k]) for i in range(0, len(rows), k)]
+    return {'ok': True, 'reset': reset or pos < 0, 'pts': pts, 'gaps': gaps, 'iv': iv, 'pos': end,
+            'last': rows[-1][0] if rows else last, 'capped': capped}
 
 
 def host_details(name, tz_offset=0):
