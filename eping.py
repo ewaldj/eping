@@ -7,7 +7,7 @@
 # I knew how it worked.
 # Now, only god knows it!
 # - - - - - - - - - - - - - - - - - - - - - - - -
-VERSION = '5.32'
+VERSION = '5.34'
 version = VERSION  # legacy alias (kept for existing references)
 
 # --- scaling limits ---
@@ -7326,7 +7326,8 @@ function reportProgress(rep){
 // must match REPORT_MAX_FILES in eping.py - do_POST silently truncates beyond
 // this, so the picker below enforces the same cap instead of letting the user
 // select more and lose files without any indication.
-var REPORT_MAX_FILES = 25;
+var REPORT_MAX_FILES = 100;
+var REPORT_UPLOAD_MAX = 8 * 1024 * 1024 * 1024;   // must match REPORT_UPLOAD_MAX in eping.py
 var reportExpect = false;   // a report was requested - poll() shows it when ready
 function openReportTab(){
   // window.open() works inside a click handler (or shortly after one) - open a
@@ -7402,6 +7403,7 @@ document.getElementById('modalBtnReportReadyClose').onclick = function(){ report
 var uploadReportModal = document.getElementById('uploadReportModal');
 var uploadReportInput = document.getElementById('uploadReportInput');
 var uploadReportFiles = [];
+var uploadReportWarn = '';
 function uploadReportOpen(){ return uploadReportModal.style.display === 'flex'; }
 function uploadReportRender(){
   var box = document.getElementById('uploadReportList');
@@ -7413,10 +7415,17 @@ function uploadReportRender(){
     d.style.color = 'var(--fg)';
     box.appendChild(d);
   });
+  if(uploadReportWarn){
+    var w = document.createElement('div');
+    w.textContent = uploadReportWarn;
+    w.style.color = 'var(--down)';
+    box.appendChild(w);
+  }
   document.getElementById('modalBtnUploadReportGo').disabled = !uploadReportFiles.length;
 }
 function openUploadReport(){
   uploadReportFiles = [];
+  uploadReportWarn = '';
   uploadReportInput.value = '';
   document.getElementById('uploadReportMax').textContent = REPORT_MAX_FILES;
   uploadReportRender();
@@ -7426,11 +7435,18 @@ function closeUploadReport(){
   uploadReportModal.style.display = 'none';
   uploadReportInput.value = '';
   uploadReportFiles = [];
+  uploadReportWarn = '';
 }
 uploadReportInput.onchange = function(){
   var all = Array.prototype.slice.call(this.files || []).filter(function(f){
     return isLogName(f.name);
   });
+  var big = all.filter(function(f){ return f.size > REPORT_UPLOAD_MAX; });
+  all = all.filter(function(f){ return f.size <= REPORT_UPLOAD_MAX; });
+  var warn = [];
+  if(big.length) warn.push(big.length + ' file(s) skipped: larger than ' + humanBytes(REPORT_UPLOAD_MAX) + ' (' + big[0].name + ')');
+  if(all.length > REPORT_MAX_FILES) warn.push((all.length - REPORT_MAX_FILES) + ' file(s) skipped: max ' + REPORT_MAX_FILES + ' per report');
+  uploadReportWarn = warn.join(' - ');
   uploadReportFiles = all.slice(0, REPORT_MAX_FILES);
   uploadReportRender();
 };
@@ -8697,7 +8713,7 @@ _report_lock = threading.Lock()   # guards _report_file_path (separate from web_
 _report_file_path = None          # last successfully generated report HTML, or None
 _report_running   = False         # guards against overlapping GENERATE REPORT runs
 
-REPORT_UPLOAD_MAX   = 1024 * 1024 * 1024   # max size of one uploaded report logfile
+REPORT_UPLOAD_MAX   = 8 * 1024 ** 3   # max size of one uploaded report logfile (streamed to disk)
 _report_upload_lock  = threading.Lock()
 _report_upload_dir   = None                 # temp dir holding UPLOAD FROM CLIENT files
 _report_upload_files = []                   # paths of the files stored there
@@ -8799,6 +8815,40 @@ def _report_upload_expand(path):
     except OSError:
         pass
     return None
+
+
+class _CountSink(object):
+    """Byte counter in place of the socket: zipfile treats it like a non-seekable stream (no tell/seek)."""
+    def __init__(self):
+        self.n = 0
+
+    def write(self, b):
+        self.n += len(b)
+        return len(b)
+
+    def flush(self):
+        pass
+
+
+_ZEROS_MB = bytes(1024 * 1024)
+
+
+def zip_stored_size(entries):
+    """Exact size of the ZIP that _stream_zip builds from entries [(arcname, size), ...] without
+    compression: the same zipfile code writes zeros into a counter - no file is read, memory stays
+    constant (about 0.1 s per 2 GB)."""
+    sink = _CountSink()
+    with zipfile.ZipFile(sink, mode='w', compression=zipfile.ZIP_STORED) as zf:
+        for arcname, size in entries:
+            zi = zipfile.ZipInfo(arcname, date_time=time.localtime()[:6])
+            zi.compress_type = zipfile.ZIP_STORED
+            with zf.open(zi, mode='w', force_zip64=size > zipfile.ZIP64_LIMIT) as zdst:
+                left = size
+                while left > 0:
+                    n = min(left, len(_ZEROS_MB))
+                    zdst.write(_ZEROS_MB if n == len(_ZEROS_MB) else _ZEROS_MB[:n])
+                    left -= n
+    return sink.n
 
 
 def is_zip_log(path):
@@ -9547,7 +9597,7 @@ SAVE_HOSTS_CMDS = tuple(b + n + a for b in ('save_hosts', 'save_hosts_file', 'sa
 # '_csv'/'_txt' force the format (bare/'_file': .csv only if the hosts carry inventory values),
 # '_all' = the full reference list instead of the shown hosts
 WEB_COMMANDS_MAX = 1000   # queued browser commands before the server answers 429
-REPORT_MAX_FILES = 25     # GENERATE REPORT: max *.csv files mergeable into one report
+REPORT_MAX_FILES = 100    # GENERATE REPORT: max *.csv files mergeable into one report
 
 
 class EpingWebHandler(http.server.BaseHTTPRequestHandler):
@@ -9598,15 +9648,37 @@ class EpingWebHandler(http.server.BaseHTTPRequestHandler):
         non-seekable-stream mode for a plain socket file object (no
         .tell()/.seek()), so this never buffers a whole file or the whole zip
         in memory: RAM stays a few MB regardless of file size or file count
-        (tested at ~500MB source: ~12MB peak RSS). Final size isn't known
-        ahead of time, so Content-Length is skipped in favour of closing the
-        connection - fine for a one-shot download. compress=False (DOWNLOAD >
+        (tested at ~500MB source: ~12MB peak RSS). compress=False (DOWNLOAD >
         CHOOSE FILE 'no compression') uses ZIP_STORED - no CPU cost, larger
         file - still a single .zip so multi-file selection stays one download.
+        When every entry is stored (no compression, or already zipped logs) the
+        size of the ZIP is known up front (zip_stored_size) and sent as
+        Content-Length, so the browser shows progress and remaining time; each file
+        is then read only up to the size taken at the start (a growing log
+        cannot change the announced length). Compressed entries: size unknown,
+        no Content-Length - the connection is closed at the end instead.
         """
         ctype = zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED
+        plan = []
+        for path, arcname in files:
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                continue
+            plan.append((path, arcname, size, (not compress) or is_zip_log(path)))
+        if not plan:
+            self._respond(404, 'text/plain; charset=utf-8', 'file not found')
+            return
+        total = None
+        if all(p[3] for p in plan):
+            try:
+                total = zip_stored_size([(p[1], p[2]) for p in plan])
+            except (RuntimeError, OverflowError, ValueError):
+                total = None
         self.send_response(200)
         self.send_header('Content-Type', 'application/zip')
+        if total is not None:
+            self.send_header('Content-Length', str(total))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('Connection', 'close')
         self.send_header('Content-Disposition', content_disposition(zip_name + '.zip'))
@@ -9616,15 +9688,20 @@ class EpingWebHandler(http.server.BaseHTTPRequestHandler):
         try:
             with zipfile.ZipFile(self.wfile, mode='w',
                                  compression=ctype, compresslevel=6 if compress else None) as zf:
-                for path, arcname in files:
+                for path, arcname, size, stored in plan:
                     zi = zipfile.ZipInfo(arcname, date_time=time.localtime()[:6])
-                    zi.compress_type = zipfile.ZIP_STORED if is_zip_log(path) else ctype
-                    with zf.open(zi, mode='w') as zdst, open(path, 'rb') as src:
-                        while True:
-                            chunk = src.read(1024 * 1024)
+                    zi.compress_type = zipfile.ZIP_STORED if stored else ctype
+                    left = size if total is not None else None      # None: read up to the end of the file
+                    with zf.open(zi, mode='w', force_zip64=size > zipfile.ZIP64_LIMIT) as zdst, open(path, 'rb') as src:
+                        while left is None or left > 0:
+                            chunk = src.read(1024 * 1024 if left is None else min(1024 * 1024, left))
                             if not chunk:
+                                if left:
+                                    raise OSError('file shrank during the download')   # announced length cannot be kept: abort
                                 break
                             zdst.write(chunk)
+                            if left is not None:
+                                left -= len(chunk)
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
