@@ -1,4 +1,4 @@
-# eping.py 5.34
+# eping.py 5.35
 
 Continuous ICMP reachability monitor built on `fping`. Scans a host list in a loop,
 reports each host UP/DOWN/NO-DNS, counts state changes. CLI (curses) or web GUI.
@@ -409,8 +409,9 @@ directly, `D` resets the selected option to its default, `R` resets all, ESC/`X`
 | TIMEZONE | -24 – +24 h | — |
 | MAX LOG SIZE | 0, 10 – 2500 MB | default `500`; `0` = no rotation |
 | MAX LOG FILES | 0 – 500 | `0` = unlimited |
+| MAX RUN | 1 – 168 h | default `24`; `0` = unlimited. After this time the checks pause like PAUSE (log comment `CHECK PAUSED (MAX RUN n h)`); RESUME starts a new period. Orange hint after `www.jeitler.cc`: `pause at <time>`, then `paused since <time>`. TUI: same hint in the top line, `[SPACE]` resumes (also pauses) |
 
-Same bounds as the matching CLI flags (`-lms`/`-lmf` for the last two - see *Output*).
+Same bounds as the matching CLI flags (`-lms`/`-lmf`/`-mr` for the last three - see *Output*).
 
 ### HTTP API
 
@@ -546,6 +547,7 @@ Hard-enforced at startup and live via ADV OPTIONS (`-web` only), same bounds.
 | `-du` | — | — | disable online version check |
 | `-lms` | 0, 10 – 2500 | 500 | max CSV log size (MB) before rotating; `0` = no rotation |
 | `-lmf` | 0 – 500 | 0 | max `eping-log_*.csv` files kept, oldest deleted first; `0` = unlimited |
+| `-mr` | 0 – 168 | 24 | MAX RUN: hours until the checks pause by themselves (RESUME starts a new period); `0` = unlimited. Long-running installs (systemd, Docker, launcher) need `-mr 0` |
 | `-lnz` | — | off | do not zip logfiles finished by size rotation (default: zipped in the background) |
 | `-web` | — | off | web GUI instead of CLI |
 | `-wv` | — | off | CLI + read-only web view |

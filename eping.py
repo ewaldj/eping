@@ -7,7 +7,7 @@
 # I knew how it worked.
 # Now, only god knows it!
 # - - - - - - - - - - - - - - - - - - - - - - - -
-VERSION = '5.34'
+VERSION = '5.35'
 version = VERSION  # legacy alias (kept for existing references)
 
 # --- scaling limits ---
@@ -58,6 +58,8 @@ RUNTIME_UNAVAILABLE = 'n/a'  # shown instead of a stale/misleading RUNTIME value
 LOG_MAX_SIZE_MIN   = 10       # MB - lower bound once log rotation by size is enabled
 LOG_MAX_SIZE_MAX   = 2500     # MB - upper bound; 0 = no limit (rotation disabled)
 LOG_MAX_FILES_MAX  = 500      # 0 = unlimited kept eping-log_*.csv files
+MAX_RUN_MAX        = 168      # hours (one week) - MAX RUN upper bound; 0 = unlimited
+MAX_RUN_DEFAULT    = 24       # hours until the checks pause by themselves
 DNS_CACHE_TTL      = 300      # seconds a resolved hostname stays valid (0 = no caching)
 DNS_FAIL_TTL       = 30       # negative cache: retry unresolvable names sooner
 DNS_TTL_JITTER_LO  = 0.5      # effective TTL is randomized to lo..1.0 x the configured
@@ -567,6 +569,61 @@ _ssh_pending  = None      # None = no change, False = switch to local, SshCfg = 
 _ssh_lock     = threading.Lock()
 _jr_pf_thread = None      # running jump host name prefetch (see run_ping_round)
 _cli_paused  = False      # PAUSE button in the curses loop (-wvc); run_web_mode() keeps its own flag
+_max_run_t0  = time.time()  # MAX RUN timer start (program start, RESUME, option change)
+_max_run_hit = 0.0        # epoch when MAX RUN paused the checks, 0 = not paused by it
+
+
+def max_run_hours(a=None):
+    """MAX RUN in hours, 0 = unlimited."""
+    try:
+        return max(0, int((a if a is not None else args).max_run))
+    except (NameError, AttributeError, TypeError, ValueError):   # args not parsed yet
+        return MAX_RUN_DEFAULT
+
+
+def max_run_rearm():
+    """Restart the MAX RUN timer (option changed)."""
+    global _max_run_t0
+    _max_run_t0 = time.time()
+
+
+def max_run_resume():
+    """RESUME / start: new timer, MAX RUN pause flag cleared."""
+    global _max_run_t0, _max_run_hit
+    _max_run_t0 = time.time()
+    _max_run_hit = 0.0
+
+
+def max_run_clear_hit():
+    """Manual PAUSE: no MAX RUN notice."""
+    global _max_run_hit
+    _max_run_hit = 0.0
+
+
+def max_run_due():
+    """True when the MAX RUN time is over (caller checks that it is not paused)."""
+    h = max_run_hours()
+    return h > 0 and time.time() >= _max_run_t0 + h * 3600
+
+
+def max_run_trigger():
+    """Mark the MAX RUN pause, returns the log comment."""
+    global _max_run_hit
+    _max_run_hit = time.time()
+    return 'CHECK PAUSED (MAX RUN %d h)' % max_run_hours()
+
+
+def max_run_text(tz_offset=0, paused=False, tui=False):
+    """Orange header hint: 'pause at <time>' while running, 'paused since <time>' after MAX RUN."""
+    def _fmt(ts):
+        return (datetime.datetime.fromtimestamp(ts)
+                + datetime.timedelta(hours=tz_offset)).strftime('%d/%m/%Y %H:%M:%S')
+    if _max_run_hit:
+        return 'paused since ' + _fmt(_max_run_hit) + (' [SPACE]=RESUME' if tui else '')
+    h = max_run_hours()
+    if h <= 0 or paused:
+        return ''
+    return 'pause at ' + _fmt(_max_run_t0 + h * 3600)
 _switching    = ''         # text shown in the web gui while a source switch is under way
 _ssh_cfgs     = []        # every SshCfg that owns a temp dir (cleaned at exit)
 _jump_last    = {'host': '', 'port': '', 'user': '', 'key': '', 'hostkey': 'accept-new', 'resolve': True}   # form values of the last try (never the secret)
@@ -5394,7 +5451,7 @@ WEB_INDEX_HTML = r"""<!DOCTYPE html>
       &copy; Ewald Jeitler &nbsp;&middot;&nbsp;
       supervised by <a href="https://jeitler.cc/nelly/" target="_blank" rel="noopener">Nelly</a> &nbsp;&middot;&nbsp;
       <span id="hdrTools"><a href="https://tools.jeitler.cc" target="_blank" rel="noopener">tools.jeitler.cc</a> &nbsp;&middot;&nbsp;</span>
-      <a href="https://www.jeitler.cc" target="_blank" rel="noopener">www.jeitler.cc</a></span>
+      <a href="https://www.jeitler.cc" target="_blank" rel="noopener">www.jeitler.cc</a><span id="hdrMaxRun" style="color:#ff9800;font-weight:bold"></span></span>
       <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
         <ellipse cx="12" cy="16.5" rx="5.4" ry="4.3"/>
         <ellipse cx="5.2" cy="10.5" rx="2.5" ry="3.1"/>
@@ -6161,7 +6218,10 @@ var ADV_OPTIONS_UI = [
     'log rotation size'],
   ['log_max_files',  'MAX LOG FILES',  '',     0,   500,  10,
     'Max number of eping-log_*.csv files kept - the oldest is deleted once a rollover exceeds this. 0 = unlimited',
-    'log files kept']
+    'log files kept'],
+  ['max_run',        'MAX RUN',        'h',    0,   168,  1,
+    'Hours until the checks pause by themselves (like PAUSE, RESUME starts a new period). The pause time is shown in orange in the header. 0 = unlimited (default 24, range 1-168 when set)',
+    'auto pause after']
 ];
 var advOptionsModal = document.getElementById('advOptionsModal');
 var advRowsBuilt     = false;
@@ -7369,6 +7429,11 @@ function postReport(names, upload){
     })
     .catch(function(){ reportAbort('report failed: request error'); });
 }
+function renderMaxRun(t){
+  var e = document.getElementById('hdrMaxRun');
+  var v = t ? ' \u00b7 ' + t : '';
+  if(e && e.textContent !== v) e.textContent = v;
+}
 var pausedOn = false;
 function renderPause(p){
   pausedOn = !!p;
@@ -8118,6 +8183,7 @@ function poll(){
       optAct.title = loggingOn ? '' : 'LOGGING is off - there is no active logfile';
     }
     renderPause(s.paused);
+    renderMaxRun(s.max_run_text);
     saveCsv        = !!s.save_csv;
     allCsv         = !!s.all_csv;
     hostfileActive = !!s.hostfile_active;
@@ -9514,7 +9580,7 @@ _OPT_KEY_DEST = {'timeout': 'timeout', 'retries': 'retries',
                  'num_of_threads': 'num_of_threads', 'waittime': 'waittime',
                  'confirm': 'confirm', 'new_grace': 'new_grace', 'silent_periods': 'silent_periods', 'rate_pps': 'rate_pps', 'flap_window': 'flap_window',
                  'dns_ttl': 'dns_ttl', 'tz_offset': 'time_zone_adjust',
-                 'log_max_size': 'log_max_size', 'log_max_files': 'log_max_files',
+                 'log_max_size': 'log_max_size', 'log_max_files': 'log_max_files', 'max_run': 'max_run',
                  'dns_servers': 'dns_servers'}
 
 def _same_opt_value(a, b):
@@ -9819,6 +9885,7 @@ class EpingWebHandler(http.server.BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 _tz = 0
             snapshot['datetime'] = now_local(_tz).strftime("%d/%m/%Y %H:%M:%S")
+            snapshot['max_run_text'] = max_run_text(_tz, bool(snapshot.get('paused')))
             snapshot['source'] = SOURCE_LABEL if ssh_cfg else ''
             snapshot['source_error'] = _source_alert if ssh_cfg else ''
             snapshot['switching'] = _switching
@@ -10689,6 +10756,7 @@ ADV_OPTIONS = [
     ('tz_offset',       'int',   -24, 24,                        1,   'h',   None),
     ('log_max_size',    'int',   LOG_MAX_SIZE_MIN, LOG_MAX_SIZE_MAX, 50, 'MB', 0),   # 0 = no limit
     ('log_max_files',   'int',   0,   LOG_MAX_FILES_MAX,         10,  '',    None),  # 0 = unlimited
+    ('max_run',         'int',   1,   MAX_RUN_MAX,               1,   'h',   0),     # 0 = unlimited
     ('dns_servers',     'str',   0,   0,                         0,   '',    None),  # GET NAMES resolvers, '' = OS
     ('ip_family',       'str',   0,   0,                         0,   '',    None),  # auto / 4 / 6 = -4 / -6
 ]
@@ -10712,6 +10780,7 @@ ADV_OPTION_LABELS = {
     'tz_offset':       'TIMEZONE',
     'log_max_size':    'MAX LOG SIZE',
     'log_max_files':   'MAX LOG FILES',
+    'max_run':         'MAX RUN',
     'dns_servers':     'DNS SERVERS',
     'ip_family':       'IP FAMILY',
 }
@@ -10768,7 +10837,7 @@ def apply_adv_option(key, raw, args):
                     val = ''
                 elif key == 'num_of_threads':
                     val = 'auto'
-                elif key == 'log_max_size':
+                elif key in ('log_max_size', 'max_run'):
                     val = 0
                 else:
                     val = None
@@ -10793,6 +10862,9 @@ def apply_adv_option(key, raw, args):
         args.log_max_size = str(int(val))
     elif key == 'log_max_files':
         args.log_max_files = str(int(val))
+    elif key == 'max_run':
+        args.max_run = str(int(val))
+        max_run_rearm()
     elif key == 'retries':
         retries = str(int(val))
     elif key == 'new_grace':
@@ -10824,6 +10896,7 @@ def adv_option_values(args, flap_window, confirm, tz_offset):
         'tz_offset':      str(tz_offset),
         'log_max_size':   args.log_max_size,
         'log_max_files':  args.log_max_files,
+        'max_run':        args.max_run,
         'dns_servers':    getattr(args, 'dns_servers', ''),
         'ip_family':      dns_family,
         'timeout':        str(timeout),
@@ -10854,6 +10927,7 @@ ADV_OPTION_CLI_FLAG = {
     'tz_offset':       '-tz',
     'log_max_size':    '-lms',
     'log_max_files':   '-lmf',
+    'max_run':         '-mr',
     'dns_servers':     '-ds',
 }
 
@@ -10898,6 +10972,7 @@ def current_option_value(key, args, timeout, retries, flap_window, confirm, tz_o
     if key == 'tz_offset':      return tz_offset
     if key == 'log_max_size':   return int(args.log_max_size)
     if key == 'log_max_files':  return int(args.log_max_files)
+    if key == 'max_run':        return int(args.max_run)
     if key == 'dns_servers':    return getattr(args, 'dns_servers', '')
     if key == 'ip_family':      return dns_family
     return None
@@ -10958,6 +11033,7 @@ def build_cli_snapshot(args, timeout, retries, flap_window,
     parts.append('-sp ' + str(args.silent_periods))
     parts.append('-lms ' + str(args.log_max_size))
     parts.append('-lmf ' + str(args.log_max_files))
+    parts.append('-mr ' + str(args.max_run))
     if args.no_check_source:
         parts.append('-ncs')
     if args.no_csv_fallback:
@@ -11520,6 +11596,10 @@ def run_web_mode(original_hosts_list, host_state, args, logfile_file_name,
                 want = (value == '1')
                 if want != paused:
                     paused = want
+                    if paused:
+                        max_run_clear_hit()
+                    else:
+                        max_run_resume()     # new MAX RUN period
                     with web_lock:
                         web_state['paused'] = paused
                     write_log_comment(args.disable_logging, logfile_file_name,
@@ -11598,6 +11678,16 @@ def run_web_mode(original_hosts_list, host_state, args, logfile_file_name,
                 web_state['logfile']      = logfile_file_name if args.disable_logging else ''
                 web_state['options']      = adv_option_values(args, flap_window,
                                                               confirm, tz_offset)
+
+        # --- MAX RUN over: pause like the PAUSE button ---
+        if not paused and max_run_due():
+            paused = True
+            write_log_comment(args.disable_logging, logfile_file_name, max_run_trigger(), tz_offset)
+            loop_stop()
+            with web_lock:
+                web_state['paused'] = True
+                web_state['message'] = 'paused - MAX RUN of %d h reached, RESUME continues the checks' % max_run_hours()
+                web_state['msg_seq'] = web_state.get('msg_seq', 0) + 1
 
         # --- paused (PAUSE button): no pings, the table stays as it is ---
         if paused:
@@ -11801,6 +11891,7 @@ if __name__=='__main__':
     parser.add_argument('-lms', '--log_max_size', default='500', dest='log_max_size', help="max CSV log file size in MB before rotating to a new file, range " + str(LOG_MAX_SIZE_MIN) + "-" + str(LOG_MAX_SIZE_MAX) + " (default: 500, 0 = no limit)")
     parser.add_argument('-lnz', '--log_no_zip', action="store_true", dest='log_no_zip', help="do not zip logfiles finished by size rotation (default: zipped to <name>.csv.zip in the background)")
     parser.add_argument('-lmf', '--log_max_files', default='0', dest='log_max_files', help="max number of eping-log_*.csv files to keep, oldest deleted first once exceeded, range 0-" + str(LOG_MAX_FILES_MAX) + " (default: 0 = unlimited)")
+    parser.add_argument('-mr', '--max_run', default=str(MAX_RUN_DEFAULT), dest='max_run', help="hours until the checks pause by themselves (RESUME starts a new period), range 1-" + str(MAX_RUN_MAX) + " (default: " + str(MAX_RUN_DEFAULT) + ", 0 = unlimited)")
     family_group = parser.add_mutually_exclusive_group()
     family_group.add_argument('-4', '--force_ipv4', action="store_true", dest='force_ipv4', help="prefer IPv4 (A records); falls back to IPv6 if a name has no A record (default preference)")
     family_group.add_argument('-6', '--force_ipv6', action="store_true", dest='force_ipv6', help="prefer IPv6 (AAAA records); falls back to IPv4 if a name has no AAAA record")
@@ -12037,6 +12128,15 @@ if __name__=='__main__':
             error_handler("ERROR: --log_max_files: must be between 0 and " + str(LOG_MAX_FILES_MAX))
     except ValueError:
         error_handler("ERROR: --log_max_files: must be between 0 and " + str(LOG_MAX_FILES_MAX))
+
+    # MAX RUN: hours until the checks pause (0 = unlimited)
+    try:
+        _mr = int(args.max_run)
+        if _mr < 0 or _mr > MAX_RUN_MAX:
+            error_handler("ERROR: --max_run: must be 0 (unlimited) or between 1 and " + str(MAX_RUN_MAX))
+    except ValueError:
+        error_handler("ERROR: --max_run: must be 0 (unlimited) or between 1 and " + str(MAX_RUN_MAX))
+    max_run_resume()
 
     # -setref only makes sense together with a learning phase
     try:
@@ -12297,6 +12397,10 @@ if __name__=='__main__':
     curses.init_pair(1, curses.COLOR_WHITE, curses.COLOR_BLACK)
     curses.init_pair(2, curses.COLOR_GREEN, curses.COLOR_BLACK)
     curses.init_pair(3, curses.COLOR_RED, curses.COLOR_BLACK)
+    try:
+        curses.init_pair(4, 208 if curses.COLORS >= 256 else curses.COLOR_YELLOW, curses.COLOR_BLACK)   # orange
+    except Exception:
+        curses.init_pair(4, curses.COLOR_YELLOW, curses.COLOR_BLACK)
 
     signal.signal(signal.SIGINT, sigint_handler)
 
@@ -13006,6 +13110,8 @@ if __name__=='__main__':
                 return 'AUTO'
             if val == 'auto':
                 return 'AUTO'
+            if key == 'max_run' and val == 0:
+                return 'UNLIMITED'
             shown = ('%.2f' % val) if kind == 'float' else str(val)
             return shown + (' ' + unit if unit else '')
 
@@ -13091,13 +13197,17 @@ if __name__=='__main__':
                     _apply(key, _presets[_i] or 'system')
                 elif ch in (curses.KEY_LEFT, ord('-'), ord('_')):
                     cur = _numeric(key, spec) - step
+                    if key == 'max_run' and _numeric(key, spec) == 0:
+                        cur = hi                    # UNLIMITED -> largest period
                     cur = max(lo, min(hi, round(cur, 2) if kind == 'float' else int(cur)))
                     ok, _val, msg = _apply(key, str(cur))
                     if not ok:
                         notice(msg.upper(), 3, 1.2)
                 elif ch in (curses.KEY_RIGHT, ord('+'), ord('=')):
                     cur = _numeric(key, spec) + step
-                    cur = max(lo, min(hi, round(cur, 2) if kind == 'float' else int(cur)))
+                    if key == 'max_run':
+                        cur = 0 if (cur > hi or _numeric(key, spec) == 0) else cur   # past the maximum = UNLIMITED
+                    cur = max(lo if key != 'max_run' else 0, min(hi, round(cur, 2) if kind == 'float' else int(cur)))
                     ok, _val, msg = _apply(key, str(cur))
                     if not ok:
                         notice(msg.upper(), 3, 1.2)
@@ -13400,6 +13510,10 @@ if __name__=='__main__':
             want = (str(bval) == '1')
             if want != _cli_paused:
                 _cli_paused = want
+                if want:
+                    max_run_clear_hit()
+                else:
+                    max_run_resume()
                 with web_lock:
                     web_state['paused'] = want
                 write_log_comment(args.disable_logging, logfile_file_name,
@@ -13787,7 +13901,15 @@ if __name__=='__main__':
                 ("DISPLAY FILTER %s active (%d of %d hosts shown, all still pinged)"
                  % (' + '.join(_ft), len(display_list), len(active_hosts_list)))[:max(10, cols - 4)], 2)
         else:
-            screen_print_center_top('eping.py version ' + version + ' by Ewald Jeitler', 1)
+            _base = 'eping.py version ' + version + ' by Ewald Jeitler'
+            _mr = max_run_text(tz_offset, _cli_paused, True)
+            if _mr and len(_base) + len(_mr) + 2 + 42 <= cols:
+                screen_print_center_top(_base + '  ' + _mr, 1)
+                screen_output(0, int((cols - len(_base) - len(_mr) - 2) / 2) + len(_base) + 2, _mr, 4, 1)
+            elif _mr:
+                screen_print_center_top(_mr[:max(10, cols - 44)], 4)
+            else:
+                screen_print_center_top(_base, 1)
 
         screen_print_date_time(1, tz_offset)
         screen_print_horizontal_line('-', 1, 1)
@@ -14082,6 +14204,8 @@ if __name__=='__main__':
                 cmd = 'EXIT'
             elif k in (ord('t'), ord('T')):
                 cmd = 'ADD_COMMENT'
+            elif k == ord(' '):
+                cmd = 'PAUSE_TOGGLE'
         if cmd == 'SET_REFERENCE':
             # the currently displayed host list becomes the new reference list -
             # display_list already has both the [U] view filter (active_hosts_list)
@@ -14102,6 +14226,19 @@ if __name__=='__main__':
             screen.clear()
             write_log_info(args.disable_logging, logfile_file_name, '-setref', tz_offset)
             cli_message = 'reference set to the ' + str(len(shown_hosts)) + ' host(s) shown'
+        elif cmd == 'PAUSE_TOGGLE':
+            _cli_paused = not _cli_paused
+            if _cli_paused:
+                max_run_clear_hit()
+            else:
+                max_run_resume()
+            with web_lock:
+                web_state['paused'] = _cli_paused
+            write_log_comment(args.disable_logging, logfile_file_name,
+                              'CHECK PAUSED' if _cli_paused else 'CHECK RESUMED', tz_offset)
+            loop_stop()
+            cli_message = 'paused - [SPACE] continues the checks' if _cli_paused else 'checks resumed'
+            screen.clear()
         elif cmd == 'CLEAR':
             active_hosts_list   = []
             original_hosts_list = []
@@ -14444,6 +14581,15 @@ if __name__=='__main__':
                     screen.refresh()
         else:
             learning_phase = True
+
+        # --- MAX RUN over: pause like the PAUSE button ---
+        if not _cli_paused and max_run_due():
+            _cli_paused = True
+            write_log_comment(args.disable_logging, logfile_file_name, max_run_trigger(), tz_offset)
+            loop_stop()
+            cli_message = 'paused - MAX RUN of %d h reached, [SPACE] or RESUME continues' % max_run_hours()
+            with web_lock:
+                web_state['paused'] = True
 
         # --- paused (PAUSE button): no pings, keys and browser commands are still handled ---
         if _cli_paused:
